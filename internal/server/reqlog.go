@@ -23,25 +23,31 @@ type traceKey struct{}
 type trace struct {
 	mu sync.Mutex
 
-	model          string
-	stream         bool
-	hadTools       bool
-	account        string
-	attempts       int
-	errorCode      string
-	keyName        string
-	sessionSrc     string
-	jamID          string
-	sticky         bool
-	promptChars    int
-	instrChanged   bool
-	sysChanged     bool
-	firstToken     time.Time
-	firstFrame     time.Time
-	firstReasoning time.Time
-	firstContent   time.Time
-	requestID      string
-	idleGapMs      int64
+	model            string
+	stream           bool
+	hadTools         bool
+	account          string
+	attempts         int
+	errorCode        string
+	keyName          string
+	sessionSrc       string
+	jamID            string
+	sticky           bool
+	promptChars      int
+	instrChanged     bool
+	sysChanged       bool
+	firstToken       time.Time
+	firstFrame       time.Time
+	firstReasoning   time.Time
+	firstContent     time.Time
+	lastContent      time.Time
+	contentChunks    int
+	reasoningChunks  int
+	streamGapMs      int64
+	streamReconnects int
+	streamOneBlock   bool
+	requestID        string
+	idleGapMs        int64
 }
 
 func (t *trace) setRequestID(id string) {
@@ -102,6 +108,17 @@ func (t *trace) markFirstContent() {
 	if t.firstToken.IsZero() {
 		t.firstToken = now
 	}
+	t.mu.Unlock()
+}
+
+func (t *trace) setStreamStats(st earlyStreamStats) {
+	t.mu.Lock()
+	t.contentChunks = st.ContentChunks
+	t.reasoningChunks = st.ReasoningChunks
+	t.lastContent = st.LastContent
+	t.streamGapMs = st.MaxContentGap.Milliseconds()
+	t.streamReconnects = st.PubReconnects
+	t.streamOneBlock = st.OneBlock
 	t.mu.Unlock()
 }
 
@@ -261,6 +278,11 @@ func (s *Server) recordChatRequest(next http.HandlerFunc) http.HandlerFunc {
 				InstructionChanged: t.instrChanged,
 				SystemChanged:      t.sysChanged,
 				IdleGapMs:          t.idleGapMs,
+				ContentChunks:      t.contentChunks,
+				ReasoningChunks:    t.reasoningChunks,
+				StreamGapMs:        t.streamGapMs,
+				StreamReconnects:   t.streamReconnects,
+				StreamOneBlock:     t.streamOneBlock,
 			}
 			t.mu.Unlock()
 
@@ -272,7 +294,11 @@ func (s *Server) recordChatRequest(next http.HandlerFunc) http.HandlerFunc {
 			firstFrame := t.firstFrame
 			firstReasoning := t.firstReasoning
 			firstContent := t.firstContent
+			lastContent := t.lastContent
 			t.mu.Unlock()
+			if !lastContent.IsZero() {
+				ev.LastContentMs = lastContent.Sub(start).Milliseconds()
+			}
 			if !firstToken.IsZero() {
 				ev.TTFTMs = firstToken.Sub(start).Milliseconds()
 			}

@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 )
@@ -47,5 +48,44 @@ func TestStreamHeartbeatAndReasoningDefaultsAndEnv(t *testing.T) {
 	}
 	if !c.Server.ReasoningAsContent {
 		t.Fatal("env reasoning_as_content=1 did not enable fallback")
+	}
+}
+
+func TestRealtimeTerminalOnlyAndSubscribeWaitConfig(t *testing.T) {
+	c := Defaults()
+	if c.Realtime.SubscribeWait.Std() != 0 {
+		t.Fatalf("default subscribe_wait = %s, want 0 (non-blocking)", c.Realtime.SubscribeWait.Std())
+	}
+	if len(c.Realtime.TerminalOnlyModels) != 1 || c.Realtime.TerminalOnlyModels[0] != "deepseek/" {
+		t.Fatalf("default terminal_only_models = %#v", c.Realtime.TerminalOnlyModels)
+	}
+	t.Setenv("CAPY2API_REALTIME_SUBSCRIBE_WAIT", "100ms")
+	t.Setenv("CAPY2API_REALTIME_TERMINAL_ONLY_MODELS", "zai/, deepseek/")
+	c.applyEnv()
+	if c.Realtime.SubscribeWait.Std() != 100*time.Millisecond {
+		t.Fatalf("env subscribe_wait = %s", c.Realtime.SubscribeWait.Std())
+	}
+	if len(c.Realtime.TerminalOnlyModels) != 2 || c.Realtime.TerminalOnlyModels[0] != "zai/" || c.Realtime.TerminalOnlyModels[1] != "deepseek/" {
+		t.Fatalf("env terminal_only_models = %#v", c.Realtime.TerminalOnlyModels)
+	}
+	t.Setenv("CAPY2API_REALTIME_TERMINAL_ONLY_MODELS", "none")
+	c.applyEnv()
+	if len(c.Realtime.TerminalOnlyModels) != 0 {
+		t.Fatalf("none should disable terminal_only_models: %#v", c.Realtime.TerminalOnlyModels)
+	}
+	// Loading an older config without the new field keeps the default, while an
+	// explicit empty array disables the suppression.
+	c2 := Defaults()
+	if err := json.Unmarshal([]byte(`{}`), c2); err != nil || len(c2.Realtime.TerminalOnlyModels) != 1 {
+		t.Fatalf("missing field did not keep default: %#v err=%v", c2.Realtime.TerminalOnlyModels, err)
+	}
+	c3 := Defaults()
+	if err := json.Unmarshal([]byte(`{"realtime":{"terminal_only_models":[]}}`), c3); err != nil || len(c3.Realtime.TerminalOnlyModels) != 0 {
+		t.Fatalf("explicit [] did not clear defaults: %#v err=%v", c3.Realtime.TerminalOnlyModels, err)
+	}
+	t.Setenv("CAPY2API_REALTIME_SUBSCRIBE_WAIT", "off")
+	c.applyEnv()
+	if c.Realtime.SubscribeWait.Std() != 0 {
+		t.Fatalf("off subscribe_wait = %s", c.Realtime.SubscribeWait.Std())
 	}
 }

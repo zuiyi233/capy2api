@@ -12,6 +12,48 @@ import (
 	"capy2api/internal/upstream"
 )
 
+func TestStreamViaPublicReconnectsWithCursorAndContinuesPrefix(t *testing.T) {
+	var calls int
+	var after string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		after = r.URL.Query().Get("after")
+		w.Header().Set("Content-Type", "text/event-stream")
+		if calls == 1 {
+			_, _ = w.Write([]byte(
+				"event: status\ndata: {\"status\":\"working\"}\n\n" +
+					"event: assistant\nid: 01AA1\ndata: {\"callId\":\"c1\",\"text\":\"Hello\"}\n\n"))
+			return // abrupt clean EOF after partial content
+		}
+		if calls > 2 {
+			t.Errorf("unexpected extra reconnect: call %d", calls)
+		}
+		_, _ = w.Write([]byte(
+			"event: assistant\nid: 01AA2\ndata: {\"callId\":\"c1\",\"text\":\"Hello world\"}\n\n" +
+				"event: done\ndata: {}\n\n"))
+	}))
+	defer srv.Close()
+
+	cfg := config.Defaults()
+	cfg.API.Base = srv.URL
+	s := New(cfg, nil, nil, nil)
+	var out strings.Builder
+	e := newEarlyStream(func(text string) error { out.WriteString(text); return nil }, nil)
+	last, stopped, err := s.streamViaPublic(context.Background(), "capy_test", "jam_reconnect", "01AA0", 3*time.Second, e.emitAuthoritative, e)
+	if err != nil {
+		t.Fatalf("streamViaPublic: %v", err)
+	}
+	if stopped || out.String() != "Hello world" {
+		t.Fatalf("out=%q stopped=%v", out.String(), stopped)
+	}
+	if calls != 2 || after != "01AA1" || last != "01AA2" {
+		t.Fatalf("calls=%d after=%q last=%q", calls, after, last)
+	}
+	if st := e.stats(); st.PubReconnects != 1 || st.ContentChunks != 2 || st.OneBlock {
+		t.Fatalf("stats = %+v", st)
+	}
+}
+
 func TestPartialStreamNeverSucceeds(t *testing.T) {
 	for _, term := range []string{"", "event: error\ndata: {\"message\":\"failed\"}\n\n"} {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

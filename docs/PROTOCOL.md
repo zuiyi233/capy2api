@@ -935,3 +935,36 @@ Capy agent 的内置工具与 OpenAI 客户端 `tools` 不是同一体系，因�
 - **CI**：新增 `.github/workflows/ci.yml`（push main / pull_request / manual），执行 gofmt 检查、
   `go vet ./...`、`go test ./...`、核心包 `-race`、`go build ./cmd/server`；与上游 `privacy-scan.yml`
   并存。
+
+### 11.9 流式重连、模型级终端模式与流式观测（2026-12-17 续）
+
+- **public SSE 断流续读**：`streamViaPublic` 对同一回合最多尝试 3 次，失败后按 `after=<lastID>` 重连
+  （首次失败间隔 150ms）。多次尝试复用同一个 `publicapi.Accumulator`，因此重连时上游重放的
+  cumulative assistant/transcript 只补未见后缀，不会重复或丢失已发内容；`lastID` 持续前移并在成功
+  回合落盘到会话游标。传输错误、异常 EOF（已有输出但未见 done）与 5xx 可重连；4xx、`event: error`
+  事件、`context` 取消与 stall watchdog 不重连。`stream stats` / `reqlog` 的 `stream_reconnects`
+  记录重连次数。
+- **realtime 订阅时序**：sticky 与 prewarm 分支在发送消息前更早 `announceJam`（例如把订阅启动提前到
+  `latestEventID` 查询之前）；`realtime.subscribe_wait` 默认 `0` 为非阻塞检查，避免给正常请求增加
+  setup 延迟；设置正时长时最多等待该时长获取订阅 ack，超时只记录日志并继续发送。订阅成功/失败通过
+  内部 ready 通道回报，未就绪时 public SSE 仍作为权威兜底。
+- **DeepSeek terminal-only 可配置**：PR #2 中写死的 `strings.HasPrefix(model,"deepseek/")` 改为
+  `realtime.terminal_only_models`（默认 `["deepseek/"]`，按模型 ID 前缀匹配；显式 `[]` 或 env
+  `CAPY2API_REALTIME_TERMINAL_ONLY_MODELS=none` 关闭）。抑制的是 provisional `text-delta`，终态
+  `message_user` 仍通过 `tool-input-delta` 或 public SSE/fallback 正常下发；`reasoning-delta` 不受影响。
+  162 实测（2026-12-17，旧二进制）`particle/particle-1` 正文 42 个分片（2797–3927ms），
+  `deepseek/deepseek-v4.1-flash-ads` reasoning 17 个分片（5129–6258ms）但正文只有 1 个 72 字分片
+  （6684ms）——后者的整块来自上游终态通道，网关无法伪造 token 流。
+- **PR #2 行为保留**：`runExchange` 使用 app SendMessage ack 事件 ID 作为本轮 polling 下界并等待
+  quiet idle + user 事件边界；Responses 只有 `suggestion` JSON schema 的请求走独立 side-branch
+  key，不推进前台会话；`chatSession.continues` 在历史分支不匹配时触发 `history_branch` 重建 jam。
+- **流式观测**：`earlyStream` 统计实际写给客户端的 `content_chunks/content_bytes/reasoning_chunks/
+  reasoning_bytes/first_content/last_content/max_gap/pub_bytes/rt_bytes/reconnects`，在 `runExchange`
+  结束日志打 `stream stats (..., one_block=..., terminal_only=...)`。`reqlog.Event` 新增
+  `content_chunks` / `reasoning_chunks` / `last_content_ms` / `stream_gap_ms` / `stream_reconnects` /
+  `stream_one_block`（仅元数据，不含正文）；`stream_one_block` 表示正文 >0 且只下发过 1 个分片。
+- **`responseStore` 确定性淘汰**：同毫秒创建多个 response id 时，容量淘汰改按单调 `seq` 而非
+  `createdAt`，避免固定时钟/同时间戳下随机淘汰；`TestResponseStoreScopeTTLAndCapacity` 不再抖动。
+- **测试**：`TestStreamViaPublicReconnectsWithCursorAndContinuesPrefix`（断流重连、cursor、前缀去重、
+  `stream_reconnects`）、`TestEarlyStreamStatsTrackChunksAndGaps`、`TestRealtimeTerminalOnlyConfigurable`、
+  `TestRealtimeTerminalOnlyAndSubscribeWaitConfig`（默认/环境变量/显式空数组覆盖）。

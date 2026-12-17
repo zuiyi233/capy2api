@@ -76,6 +76,14 @@
     "max_mb": 64
   },
 
+  "realtime": {
+    "enabled": true,
+    "url": "wss://realtime-production.cloud.capy.ai/realtime",
+    "persistent": true,
+    "subscribe_wait": "0s",
+    "terminal_only_models": ["deepseek/"]
+  },
+
   "device_tunnel": {
     "enabled": false,
     "allow_bash": false,

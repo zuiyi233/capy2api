@@ -126,6 +126,16 @@ type Event struct {
 	FirstReasoningMs int64 `json:"first_reasoning_ms,omitempty"`
 	// FirstContentMs is the first visible content or tool_call delta.
 	FirstContentMs int64 `json:"first_content_ms,omitempty"`
+	// Streaming diagnostics: how many content/reasoning chunks reached the
+	// client, when the last content chunk arrived, the largest gap between
+	// content chunks, public-SSE reconnects, and whether all content arrived
+	// as one block (no visible incremental stream).
+	ContentChunks    int   `json:"content_chunks,omitempty"`
+	ReasoningChunks  int   `json:"reasoning_chunks,omitempty"`
+	LastContentMs    int64 `json:"last_content_ms,omitempty"`
+	StreamGapMs      int64 `json:"stream_gap_ms,omitempty"`
+	StreamReconnects int   `json:"stream_reconnects,omitempty"`
+	StreamOneBlock   bool  `json:"stream_one_block,omitempty"`
 	// Attempts counts how many accounts were tried before this one answered.
 	Attempts int `json:"attempts,omitempty"`
 

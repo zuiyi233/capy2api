@@ -23,20 +23,43 @@ import (
 // the other catch up, and overlapping chunks collapse without duplicates or
 // gaps.
 type earlyStream struct {
-	terminalOnly bool
-	progress     atomic.Uint64
-	watch        atomic.Pointer[stallGuard]
-	mu           sync.Mutex
-	emit         func(string) error
-	reasoning    func(string) error
-	rtBytes      int
-	pubBytes     int
-	clientText   strings.Builder
-	finalReady   chan struct{}
-	rtStop       bool
-	pubStop      bool
-	closed       bool
-	err          error
+	terminalOnly    bool
+	progress        atomic.Uint64
+	watch           atomic.Pointer[stallGuard]
+	mu              sync.Mutex
+	emit            func(string) error
+	reasoning       func(string) error
+	rtBytes         int
+	pubBytes        int
+	pubReconnects   int
+	clientText      strings.Builder
+	contentChunks   int
+	contentBytes    int
+	reasoningChunks int
+	reasoningBytes  int
+	firstContent    time.Time
+	lastContent     time.Time
+	maxContentGap   time.Duration
+	finalReady      chan struct{}
+	rtStop          bool
+	pubStop         bool
+	closed          bool
+	err             error
+}
+
+// earlyStreamStats is a point-in-time snapshot of what reached the client.
+type earlyStreamStats struct {
+	ContentChunks   int
+	ContentBytes    int
+	ReasoningChunks int
+	ReasoningBytes  int
+	PubBytes        int
+	RtBytes         int
+	PubReconnects   int
+	FirstContent    time.Time
+	LastContent     time.Time
+	MaxContentGap   time.Duration
+	OneBlock        bool
 }
 
 func newEarlyStream(emit func(string) error, reasoning func(string) error) *earlyStream {
@@ -51,6 +74,18 @@ func (e *earlyStream) writeLocked(text string) {
 		e.err = err
 		return
 	}
+	now := time.Now()
+	if e.contentChunks > 0 {
+		if gap := now.Sub(e.lastContent); gap > e.maxContentGap {
+			e.maxContentGap = gap
+		}
+	}
+	e.contentChunks++
+	e.contentBytes += len(text)
+	if e.firstContent.IsZero() {
+		e.firstContent = now
+	}
+	e.lastContent = now
 	e.clientText.WriteString(text)
 }
 
@@ -103,7 +138,10 @@ func (e *earlyStream) emitReasoning(text string) {
 	}
 	if err := e.reasoning(text); err != nil {
 		e.err = err
+		return
 	}
+	e.reasoningChunks++
+	e.reasoningBytes += len(text)
 }
 
 // emitAuthoritative feeds text from the public SSE/polling path.
@@ -126,11 +164,48 @@ func (e *earlyStream) Err() error {
 	return e.err
 }
 
+// realtimeTerminalOnly reports whether preliminary realtime text-delta prose
+// must be suppressed for model. Prefix matching lets configuration use "deepseek/".
+func (s *Server) realtimeTerminalOnly(model string) bool {
+	for _, prefix := range s.cfg.Realtime.TerminalOnlyModels {
+		if p := strings.TrimSpace(prefix); p != "" && strings.HasPrefix(model, p) {
+			return true
+		}
+	}
+	return false
+}
+
 // RealtimeBytes reports how much text the realtime socket contributed.
 func (e *earlyStream) RealtimeBytes() int {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.rtBytes
+}
+
+// notePublicReconnect records a public-SSE reconnect attempt for diagnostics.
+func (e *earlyStream) notePublicReconnect() {
+	e.mu.Lock()
+	e.pubReconnects++
+	e.mu.Unlock()
+}
+
+// stats returns a lock-guarded snapshot of delivered streaming metrics.
+func (e *earlyStream) stats() earlyStreamStats {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return earlyStreamStats{
+		ContentChunks:   e.contentChunks,
+		ContentBytes:    e.contentBytes,
+		ReasoningChunks: e.reasoningChunks,
+		ReasoningBytes:  e.reasoningBytes,
+		PubBytes:        e.pubBytes,
+		RtBytes:         e.rtBytes,
+		PubReconnects:   e.pubReconnects,
+		FirstContent:    e.firstContent,
+		LastContent:     e.lastContent,
+		MaxContentGap:   e.maxContentGap,
+		OneBlock:        e.contentBytes > 0 && e.contentChunks == 1,
+	}
 }
 
 // feedRealtimeDelta forwards one realtime delta into the early stream and
@@ -182,7 +257,20 @@ func feedRealtimeDelta(ctx context.Context, early *earlyStream, tracker *realtim
 // runRealtimeEarly attaches to Capy's realtime gateway in the background and
 // forwards message_user answer deltas. With persistent mode it reuses the
 // account's shared WebSocket hub; otherwise it dials one socket per request.
-func (s *Server) runRealtimeEarly(ctx context.Context, acc *store.Account, jwt string, jamCh <-chan string, early *earlyStream) {
+func (s *Server) runRealtimeEarly(ctx context.Context, acc *store.Account, jwt string, jamCh <-chan string, early *earlyStream, ready chan<- bool) {
+	notified := false
+	notify := func(ok bool) {
+		if ready == nil || notified {
+			return
+		}
+		notified = true
+		select {
+		case ready <- ok:
+		default:
+		}
+	}
+	defer func() { notify(false) }()
+
 	if s.realtimePersistent() && acc != nil {
 		hub := s.realtimeHub(acc)
 		if hub == nil {
@@ -203,6 +291,7 @@ func (s *Server) runRealtimeEarly(ctx context.Context, acc *store.Account, jwt s
 			}
 			return
 		}
+		notify(true)
 		defer sub.Cancel()
 		tracker := realtime.NewFinalTextTracker()
 		for {
@@ -246,6 +335,7 @@ func (s *Server) runRealtimeEarly(ctx context.Context, acc *store.Account, jwt s
 		}
 		return
 	}
+	notify(true)
 	tracker := realtime.NewFinalTextTracker()
 	err = conn.Watch(ctx, jamID, func(d realtime.Delta) error {
 		return feedRealtimeDelta(ctx, early, tracker, d)

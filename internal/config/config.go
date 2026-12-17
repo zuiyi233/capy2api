@@ -242,6 +242,14 @@ type Config struct {
 		// Persistent reuses one WebSocket per account for all subscribed jams
 		// instead of dialing a fresh socket per request.
 		Persistent *bool `json:"persistent,omitempty"`
+		// SubscribeWait bounds how long a turn waits for the realtime subscribe
+		// ack before posting the message. A ready subscription prevents losing
+		// the first reasoning/content deltas; 0 disables the wait.
+		SubscribeWait Duration `json:"subscribe_wait,omitempty"`
+		// TerminalOnlyModels lists model-id prefixes whose provisional realtime
+		// text-delta prose is ignored in favour of the terminal message_user
+		// answer. An explicit empty list [] disables the suppression.
+		TerminalOnlyModels []string `json:"terminal_only_models,omitempty"`
 	} `json:"realtime"`
 
 	// CacheGeneration is an operator-controlled tag folded into the stable tool
@@ -342,6 +350,8 @@ func Defaults() *Config {
 	c.Realtime.URL = "wss://realtime-production.cloud.capy.ai/realtime"
 	persistent := true
 	c.Realtime.Persistent = &persistent
+	c.Realtime.SubscribeWait = 0
+	c.Realtime.TerminalOnlyModels = []string{"deepseek/"}
 	return c
 }
 
@@ -431,6 +441,27 @@ func (c *Config) applyEnv() {
 	}
 	if v := os.Getenv("CAPY2API_REALTIME"); v == "0" || v == "false" {
 		c.Realtime.Enabled = false
+	}
+	if v := strings.TrimSpace(os.Getenv("CAPY2API_REALTIME_SUBSCRIBE_WAIT")); v != "" {
+		if v == "0" || v == "off" {
+			c.Realtime.SubscribeWait = 0
+		} else if d, err := time.ParseDuration(v); err == nil && d >= 0 {
+			c.Realtime.SubscribeWait = Duration(d)
+		}
+	}
+	if v, ok := os.LookupEnv("CAPY2API_REALTIME_TERMINAL_ONLY_MODELS"); ok {
+		fields := strings.FieldsFunc(v, func(r rune) bool { return r == ',' || r == ';' || r == '\n' })
+		models := make([]string, 0, len(fields))
+		for _, f := range fields {
+			if p := strings.TrimSpace(f); p != "" {
+				models = append(models, p)
+			}
+		}
+		switch strings.ToLower(strings.TrimSpace(v)) {
+		case "none", "off", "false", "0":
+			models = nil
+		}
+		c.Realtime.TerminalOnlyModels = models
 	}
 	if v := strings.TrimSpace(os.Getenv("CAPY2API_DEFAULT_SESSION")); v != "" {
 		c.Pool.DefaultSession = v

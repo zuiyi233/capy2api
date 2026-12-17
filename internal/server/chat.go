@@ -1100,7 +1100,7 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 		}
 	}
 	early := newEarlyStream(emit, emitReasoning)
-	early.terminalOnly = strings.HasPrefix(model, "deepseek/")
+	early.terminalOnly = s.realtimeTerminalOnly(model)
 	emit = early.emitAuthoritative
 	res := sessionFrom(ctx)
 	instrSig, systemSig := "", ""
@@ -1109,11 +1109,13 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 	}
 	var rtCancel context.CancelFunc
 	var jamCh chan string
+	var rtReady chan bool
 	if s.cfg.Realtime.Enabled {
 		var rtCtx context.Context
 		rtCtx, rtCancel = context.WithCancel(ctx)
 		jamCh = make(chan string, 1)
-		go s.runRealtimeEarly(rtCtx, acc, jwt, jamCh, early)
+		rtReady = make(chan bool, 1)
+		go s.runRealtimeEarly(rtCtx, acc, jwt, jamCh, early, rtReady)
 	}
 	defer func() {
 		if rtCancel != nil {
@@ -1132,6 +1134,36 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 			}
 		}
 	}
+	// Check whether the realtime subscription is ready before posting. With
+	// subscribe_wait=0 this is a non-blocking check so normal requests pay no
+	// extra latency; operators can raise it to trade a little setup time for a
+	// stronger guarantee against losing the first delta.
+	waitRealtimeReady := func(jamID string) {
+		if rtReady == nil {
+			return
+		}
+		wait := s.cfg.Realtime.SubscribeWait.Std()
+		if wait <= 0 {
+			select {
+			case <-rtReady:
+			default:
+			}
+			return
+		}
+		timer := time.NewTimer(wait)
+		defer timer.Stop()
+		select {
+		case ok := <-rtReady:
+			if !ok && ctx.Err() == nil {
+				log.Printf("chat: realtime subscribe unavailable jam=%s; sending anyway", jamID)
+			}
+		case <-timer.C:
+			if ctx.Err() == nil {
+				log.Printf("chat: realtime subscribe not ready after %s jam=%s; sending anyway", wait, jamID)
+			}
+		case <-ctx.Done():
+		}
+	}
 
 	var jamID string
 	var cursor string
@@ -1143,6 +1175,23 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 	collectBefore := ""
 	collectFresh := false
 	collectGapMs := int64(0)
+	defer func() {
+		st := early.stats()
+		if tr := traceFrom(ctx); tr != nil {
+			tr.setStreamStats(st)
+		}
+		if st.ContentBytes > 0 || st.ReasoningBytes > 0 {
+			firstStr, lastStr := "0s", "0s"
+			if !st.FirstContent.IsZero() {
+				firstStr = st.FirstContent.Sub(start).Round(time.Millisecond).String()
+				lastStr = st.LastContent.Sub(start).Round(time.Millisecond).String()
+			}
+			log.Printf("chat: jam=%s stream stats (content_chunks=%d content_bytes=%d reasoning_chunks=%d reasoning_bytes=%d pub_bytes=%d rt_bytes=%d first_content=%s last_content=%s max_gap=%s reconnects=%d one_block=%v terminal_only=%v)",
+				jamID, st.ContentChunks, st.ContentBytes, st.ReasoningChunks, st.ReasoningBytes,
+				st.PubBytes, st.RtBytes, firstStr, lastStr, st.MaxContentGap.Round(time.Millisecond),
+				st.PubReconnects, st.OneBlock, early.terminalOnly)
+		}
+	}()
 	defer func() {
 		if retErr != nil && jamID != "" && (errors.Is(retErr, context.Canceled) || !pool.IsClientError(retErr)) {
 			s.sess.markRotate(key, "interrupted_turn")
@@ -1216,6 +1265,7 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 			tr.setIdleGap(collectGapMs)
 		}
 		jamID = sess.jamID
+		announceJam(jamID)
 		cursor = sess.lastEventID
 		msg := latestInput(req.Messages)
 		if overridePrompt != "" {
@@ -1246,11 +1296,10 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 		if cursor == "" {
 			cursor = s.latestEventID(ctx, jwt, org, jamID)
 		}
-		// Subscribe the realtime listener in parallel. Do not block SendMessage on
-		// the subscribe ack: the turn-start happens ~1.5s after the message is posted,
-		// so waiting here only added ~300ms to every warm request without preventing
-		// any real loss.
-		announceJam(jamID)
+		// Subscribe the realtime listener in parallel (announced earlier). Do not block
+		// SendMessage on the subscribe ack by default: the turn-start happens ~1.5s
+		// after the message is posted, so waiting here only adds setup latency.
+		waitRealtimeReady(jamID)
 		sentID, err = s.sendTurnMessage(ctx, acc, jwt, org, jamID, msg, model, files)
 		if err != nil {
 			return err
@@ -1288,11 +1337,12 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 			// finished. Seed the cursor after it so only this turn's output is
 			// streamed and metered.
 			jamID = pre.ID
+			announceJam(jamID)
 			cursor = pre.Cursor
 			if cursor == "" {
 				cursor = s.latestEventID(ctx, jwt, org, jamID)
 			}
-			announceJam(jamID)
+			waitRealtimeReady(jamID)
 			sentID, err = s.sendTurnMessage(ctx, acc, jwt, org, jamID, fullPrompt, model, files)
 			if err != nil {
 				return err
@@ -1634,6 +1684,30 @@ func (b *pollBoundary) idleDrained(newCount int, moved bool) bool {
 var errPartialStream = errors.New("incomplete upstream response")
 var errStopStream = errors.New("stop stream")
 
+const (
+	publicSSEMaxAttempts  = 3
+	publicSSERetryBackoff = 150 * time.Millisecond
+)
+
+// publicStreamRetryable reports whether reconnecting the read-only SSE stream
+// can recover the turn. Auth/client errors and stream-level upstream errors are
+// terminal; transport/EOF/5xx failures are worth another attempt.
+func publicStreamRetryable(ctx context.Context, err error) bool {
+	if err == nil || ctx.Err() != nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	msg := err.Error()
+	for _, code := range []string{"HTTP 400", "HTTP 401", "HTTP 403", "HTTP 404", "HTTP 405", "HTTP 422", "HTTP 429"} {
+		if strings.Contains(msg, code) {
+			return false
+		}
+	}
+	return true
+}
+
 // publicClient returns the cached public API client for an org API key. The
 // client's transport pools connections; creating a new one per request forced
 // a fresh proxy CONNECT + TLS handshake (0.8-2.4s) before the first SSE byte.
@@ -1671,74 +1745,123 @@ func (s *Server) streamViaPublic(ctx context.Context, apiKey, jamID, cursor stri
 
 	emitted := 0
 	sawWorking := false
-	err := pub.StreamThreadWithOptions(turnCtx, jamID, publicapi.StreamOptions{After: cursor}, func(f publicapi.Frame) error {
-		// Pure keepalive frames prove the socket is alive but not that the model
-		// is making progress; they must not defeat the stall watchdog.
-
-		if f.ID != "" {
-			if lastID != "" && f.ID <= lastID {
-				return nil // old event replayed despite the cursor
+	for attempt := 1; attempt <= publicSSEMaxAttempts; attempt++ {
+		attemptStoppedAtTranscript := false
+		var emitErr error
+		err := pub.StreamThreadWithOptions(turnCtx, jamID, publicapi.StreamOptions{After: lastID}, func(f publicapi.Frame) error {
+			// Pure keepalive frames prove the socket is alive but not that the model
+			// is making progress; they must not defeat the stall watchdog.
+			if f.ID != "" {
+				if lastID != "" && f.ID <= lastID {
+					return nil // old event replayed despite the cursor
+				}
+				lastID = f.ID
 			}
-			lastID = f.ID
-		}
-		if f.Event != "heartbeat" {
-			guard.Touch()
-		}
-		switch f.Event {
-		case "status":
-			var st struct {
-				Status string `json:"status"`
+			if f.Event != "heartbeat" {
+				guard.Touch()
 			}
-			if json.Unmarshal([]byte(f.Data), &st) == nil {
-				if st.Status == "working" {
-					sawWorking = true
-				} else if st.Status == "idle" && sawWorking && acc.Text() == "" {
-					// Turn ended without any text (typically a tool-only turn);
-					// let the caller fall back instead of waiting for a stall.
+			switch f.Event {
+			case "status":
+				var st struct {
+					Status string `json:"status"`
+				}
+				if json.Unmarshal([]byte(f.Data), &st) == nil {
+					if st.Status == "working" {
+						sawWorking = true
+					} else if st.Status == "idle" && sawWorking && acc.Text() == "" {
+						// Turn ended without any text (typically a tool-only turn);
+						// let the caller fall back instead of waiting for a stall.
+						return errStopStream
+					}
+				}
+			}
+			delta, ferr := acc.Frame(f)
+			if ferr != nil {
+				return ferr
+			}
+			if delta != "" {
+				if tr := traceFrom(ctx); tr != nil {
+					tr.markFirstFrame()
+				}
+				emitted++
+				if e := emit(delta); e != nil {
+					emitErr = e
+					return e
+				}
+			}
+			if acc.Done() {
+				return errStopStream
+			}
+			// A new committed assistant transcript is authoritative and ends the
+			// turn even if no turn/end frame arrived.
+			if f.Event == "transcript" && f.ID != "" && acc.Text() != "" {
+				var m struct {
+					Source string `json:"source"`
+				}
+				if json.Unmarshal([]byte(f.Data), &m) == nil && m.Source == "assistant" {
+					attemptStoppedAtTranscript = true
 					return errStopStream
 				}
 			}
+			return nil
+		})
+
+		if emitErr != nil {
+			return lastID, false, emitErr
 		}
-		delta, ferr := acc.Frame(f)
-		if ferr != nil {
-			return ferr
-		}
-		if delta != "" {
-			if tr := traceFrom(ctx); tr != nil {
-				tr.markFirstFrame()
+		if errors.Is(err, errStopStream) {
+			if attemptStoppedAtTranscript || acc.Done() {
+				return lastID, attemptStoppedAtTranscript && !acc.Done(), nil
 			}
-			emitted++
-			if e := emit(delta); e != nil {
-				return e
-			}
+			// status=idle before any text: fall through to the final no-text error.
+			err = nil
 		}
-		if acc.Done() {
-			return errStopStream
-		}
-		// A new committed assistant transcript is authoritative and ends the
-		// turn even if no turn/end frame arrived.
-		if f.Event == "transcript" && f.ID != "" && acc.Text() != "" {
-			var m struct {
-				Source string `json:"source"`
+		if err == nil {
+			if acc.Done() {
+				return lastID, false, nil
 			}
-			if json.Unmarshal([]byte(f.Data), &m) == nil && m.Source == "assistant" {
-				stoppedAtTranscript = true
-				return errStopStream
+			if emitted > 0 || acc.Text() != "" {
+				err = fmt.Errorf("%w after %d chunks: unexpected EOF", errPartialStream, emitted)
 			}
 		}
-		return nil
-	})
-	if err != nil && !errors.Is(err, errStopStream) {
-		if emitted > 0 {
-			return lastID, false, fmt.Errorf("%w after %d chunks: %w", errPartialStream, emitted, err)
+
+		if err != nil {
+			if acc.Err() != nil {
+				return lastID, false, acc.Err()
+			}
+			if ctx.Err() != nil {
+				return lastID, false, ctx.Err()
+			}
+			if stallTimeout > 0 && guard.Fired() && ctx.Err() == nil {
+				return lastID, false, fmt.Errorf("no progress for %s: %w", stallTimeout, errNoProgress)
+			}
+			if publicStreamRetryable(ctx, err) && attempt < publicSSEMaxAttempts {
+				if len(live) > 0 {
+					live[0].notePublicReconnect()
+				}
+				log.Printf("chat: public SSE stream error (%v); reconnecting jam=%s attempt=%d/%d after=%s",
+					err, jamID, attempt, publicSSEMaxAttempts, lastID)
+				timer := time.NewTimer(publicSSERetryBackoff)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return lastID, false, ctx.Err()
+				case <-turnCtx.Done():
+					timer.Stop()
+					if stallTimeout > 0 && guard.Fired() && ctx.Err() == nil {
+						return lastID, false, fmt.Errorf("no progress for %s: %w", stallTimeout, errNoProgress)
+					}
+					return lastID, false, turnCtx.Err()
+				case <-timer.C:
+				}
+				continue
+			}
+			if emitted > 0 {
+				return lastID, false, fmt.Errorf("%w after %d chunks: %w", errPartialStream, emitted, err)
+			}
+			return lastID, false, err
 		}
-		if stallTimeout > 0 && guard.Fired() && ctx.Err() == nil {
-			return lastID, false, fmt.Errorf("no progress for %s: %w", stallTimeout, errNoProgress)
-		}
-		return lastID, false, err
-	}
-	if err == nil && emitted > 0 && !acc.Done() {
-		return lastID, stoppedAtTranscript, errPartialStream
+		break
 	}
 	if acc.Err() != nil {
 		return lastID, false, acc.Err()
