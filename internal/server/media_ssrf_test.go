@@ -64,8 +64,11 @@ func TestValidateRemoteImage(t *testing.T) {
 	if _, err := validateRemoteImage("text/html", png); err == nil {
 		t.Fatal("mismatched Content-Type was accepted")
 	}
-	if _, err := validateRemoteImage("image/svg+xml", []byte(`<svg xmlns="http://www.w3.org/2000/svg"></svg>`)); err == nil {
-		t.Fatal("remote SVG was accepted")
+	if mt, err := validateRemoteImage("image/svg+xml", []byte(`<svg xmlns="http://www.w3.org/2000/svg"></svg>`)); err != nil || mt != "image/svg+xml" {
+		t.Fatalf("valid SVG rejected: mt=%q err=%v", mt, err)
+	}
+	if _, err := validateRemoteImage("image/svg+xml", []byte(`<html><body><svg></svg></body></html>`)); err == nil {
+		t.Fatal("HTML disguised as SVG was accepted")
 	}
 	if _, err := validateRemoteImage("image/png", []byte("hello world")); err == nil || !strings.Contains(err.Error(), "not a supported image") {
 		t.Fatalf("non-image error = %v", err)

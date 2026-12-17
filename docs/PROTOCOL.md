@@ -984,7 +984,7 @@ Capy agent 的内置工具与 OpenAI 客户端 `tools` 不是同一体系，因�
    SSE 写入和心跳加 30s 写超时（`statusWriter` 实现 `Unwrap` 支持 `http.ResponseController`），客户端断开后
    流式回调返回错误。
 3. **SSRF 加固**：远程图片拉取 dial-time 拒绝 CGNAT/Tailscale（100.64/10）、文档/基准/组播/保留段与
-   IPv6 特殊前缀（NAT64/6to4/ULA 等），校验响应声明 Content-Type 与实际图片魔数一致且非 SVG。
+   IPv6 特殊前缀（NAT64/6to4/ULA 等），校验响应声明 Content-Type 与实际图片魔数一致（当时仅允许位图；2026-12-18 二轮起改为合法 SVG 可接受，HTML 伪装图片仍拒绝，见 §11.11）。
 4. **管理面鉴权收紧**：`/status`、`/metrics` 只接受 legacy/master API key（命名推理 key 401）；
    `keyGate` 无凭据时 fail-closed；面板未配置 `api_key` 返回 503 `panel_disabled`；`/status` 账号 UID
    哈希化并清空 Email/Name/Org，`/metrics` 的 `uid` 标签为 `acct-<sha256 前 6 字节>`。
@@ -1006,3 +1006,49 @@ Capy agent 的内置工具与 OpenAI 客户端 `tools` 不是同一体系，因�
     CGNAT/保留网段与 MIME 校验、管理面鉴权与脱敏、response 持久化、client 缓存、上传分类、流式分歧等单测；
     `go test -race ./...` 全通过；日志关键路径（public SSE 重连/done/stats、realtime、usage fetch、SSE 写错误）
     统一带 request_id。
+
+### 11.11 2026-12-18 二轮审计加固（10 项 + 通用附件）
+
+1. **API key 作用域与配置校验**：`config.ValidateAPIKeys` 校验命名 key（禁止保留名 `default`、name/key 不重复、
+   key 不等于主 key、RPM/MaxConcurrent 非负、models 去重并规范化），`Load` 与面板 `SetAPIKeys` 共用；
+   `keyIdentity`/`keyState` 增加稳定 `scope`（主 key `default`，命名 key `key-<sha256 前 16 字节 hex>`，改名不变），
+   会话粘性键按 scope 隔离，避免改名串会话或不同 key 共用 namespace。
+2. **通用附件与安全边界**：`chatImage.Kind` 区分 image/file；OpenAI Chat `image_url/input_image/image` 与
+   `file/input_file/document`、Anthropic `image/document`、Responses `input_image/input_file/file/document`
+   统一解析为图片与文件附件。每轮最多 8 个、单个 20MB、总 40MB、并发解析上限 4，按 `mediaType+sha256(data)` 去重；
+   `file_id:` 返回明确 400（提示改用内联 base64/`file_data` 或公开 URL）；`unsupported://` 明确 400。
+   data URI 增加解码上限；图片块必须真实图片字节，支持 PNG/JPEG/GIF/WebP/AVIF/HEIC 与合法 XML 根 `<svg>` 的 SVG，
+   HTML 伪装图片拒绝；文件块保留合法声明 MIME（如 `text/html`、`image/svg+xml`、`application/pdf`、`text/plain`），
+   空/octet-stream 回退嗅探/扩展名；MIME 经 `mime.ParseMediaType` 去参数并校验 token 防 header 注入；
+   文件名去路径/控制字符、限 200 字节且按 UTF-8 边界截断；远程抓取保留 SSRF 公网校验、dial-time 防护、20MB 与
+   重定向上限；请求体通用上限 32MB。网关不渲染/执行附件，只上传至 Capy。
+3. **流式 SSE 写失败传播与 usage 有界回填**：`sseStream` 增 `onWriteErr`/`writeFailed`，首次写失败调用回调取消
+   上游 stream context，text/reasoning/tools sink 写入前后检查 `st.Err()`，心跳与数据帧共用写 deadline/失败路径；
+   `fetchTurnUsageBounded` 在流式终态帧前最多等待 350ms 回填 usage，未完成则终止等待并交由异步 collector 续记。
+4. **Responses 持久化加固**：`responseStore` 增 `saveMu` 串行化保存；过期堆压缩保持 ≤2×items+64；
+   主文件缺失/损坏回退 `.bak`；`SetPersistPath` 合并内存与磁盘条目并由 `.bak` 恢复 dirty/gen；临时文件唯一命名
+   +0600+write/fsync/close+rename，并备份旧主文件为 `.bak`，保存后同步目录。
+5. **Realtime Hub 订阅重试与指标**：`hubSub.isLost` 检测断线/摘除；`Subscribe` 最多 3 次尝试（先 ensureConn，
+   锁内确认连接未变后注册，ack/lost 失败走清理或重试）；`earlyStream` 持久 Hub 路径最多重订阅 2 次（指数退避
+   150ms 起），`realtimeResubscribes` 计数；慢订阅者回调锁外触发进程级 `realtimeSlowDrops`。
+6. **缓存亲和选号**：`pool.cache_affinity`（默认 true）维护 `prefixKey -> accountUID` 亲和表（TTL 6h、上限 2048），
+   `AcquireModelPinnedAffinity` 在 preferUID 之后、加权/轮询之前软优先命中 live 账号；缓存命中且 fresh 的回合
+   `RecordCacheAffinity` 记录亲和；`CacheAffinityLookups/Hits` 接入 Prometheus。
+7. **Prometheus/状态规范化**：`renderMetrics` 单次快照、按名排序、所有 family 补 HELP/TYPE、标签按 Prometheus
+   规则转义（`\\`、`\"`、`\n`，控制字符替换空格）；新增 `capy2api_cache_affinity_*`、
+   `capy2api_realtime_resubscribes_total`、`capy2api_invalid_tool_calls_total` 及按模型 cache/stream 系列指标；
+   `/status.stream_diagnostics` 增加 `realtime_slow_drops_total`/`realtime_resubscribes`/`invalid_tool_calls_total`。
+8. **工具调用鲁棒性**：工具名去重排序；正文含 sentinel 但既无平衡 envelope 对象也不以 `{` 开头时按普通散文处理，
+   不再误报 `invalid_tool_call`；真正畸形 envelope（含强制 tool_choice 重试仍失败/无输出合成失败）计入
+   `invalidToolCalls` 并暴露指标。
+9. **测试覆盖**：新增 `internal/config/keys_validate_test.go`、`internal/pool/cache_affinity_test.go`、
+   `internal/server/audit_hardening_test.go`，更新 `media_ssrf_test.go`（SVG 合法接受、HTML 伪装仍拒绝）与
+   `hub_slow_test.go`（slow drop 回调计数）；覆盖附件多协议解析、MIME/文件名、key scope、Responses `.bak`
+   恢复/合并/并发保存、SSE 写失败只回调一次、指标转义与新增指标。
+10. **162 部署与线上验证（2026-12-18）**：Linux amd64 二进制
+    `dist/capy2api-linux-amd64-audit2` 9,293,984B，SHA256
+    `a635adf463679fe66e27b2de046b5e20f0a46d23c04fd11a6ad2ed2ea96886e7`；备份
+    `/opt/capy2api/capy2api.bak-20261218-pre-audit2` 与 `config.json.bak-20261218-pre-audit2` 后覆盖重启；
+    healthz `2/2` 设备在线，config 保持 `capy2api:capy2api 600`；旧回归 `verify_auditfix2.py pre/post` 全通过，
+    `verify_audit2_new.py` 全通过（Chat HTML、Chat SVG 图片、Anthropic HTML document、Responses PDF 附件均 200 且
+    usage 非零，`file_id` 明确 400，HTML 伪装图片 400，新指标齐全）；无 error/panic/timeout 日志。

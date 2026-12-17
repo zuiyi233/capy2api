@@ -657,6 +657,10 @@ func parseToolCalls(text string, specs []toolSpec) ([]openAIToolCall, bool, erro
 	}
 	if obj, ok := extractToolEnvelopeObject(body); ok {
 		body = obj
+	} else if !strings.HasPrefix(strings.TrimSpace(body), "{") {
+		// Prose that merely mentions a sentinel string is not an attempt at a
+		// tool envelope; let it through as ordinary text.
+		return nil, false, nil
 	}
 	var obj map[string]json.RawMessage
 	if err := json.Unmarshal([]byte(body), &obj); err != nil {
@@ -726,12 +730,16 @@ func hasRawKey(obj map[string]json.RawMessage, key string) bool {
 }
 
 func toolNames(specs []toolSpec) string {
-	names := make([]string, 0, len(specs))
-	for _, s := range specs {
-		names = append(names, s.Name)
-	}
-	if len(names) == 0 {
+	if len(specs) == 0 {
 		return "(none)"
+	}
+	sorted := sortedToolSpecs(specs)
+	names := make([]string, 0, len(sorted))
+	for i, s := range sorted {
+		if i > 0 && s.Name == sorted[i-1].Name {
+			continue
+		}
+		names = append(names, s.Name)
 	}
 	return strings.Join(names, ", ")
 }

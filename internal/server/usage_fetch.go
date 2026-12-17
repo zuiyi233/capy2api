@@ -21,6 +21,9 @@ const (
 	// race has time to settle without extending the total usage_fetch_timeout
 	// budget beyond 4s.
 	usageFetchRetryDelay = 200 * time.Millisecond
+	// streamingUsageWait bounds the synchronous usage lookup placed before a
+	// streaming terminal frame when the client asked for usage.
+	streamingUsageWait = 350 * time.Millisecond
 )
 
 // fetchTurnUsage reads the committed assistant event from the app API when
@@ -69,6 +72,18 @@ func (s *Server) fetchTurnUsage(ctx context.Context, jwt, org, jamID, beforeCurs
 		log.Printf("chat: usage fetch jam=%s req=%s: %v", jamID, reqID, lastErr)
 	}
 	return nil
+}
+
+// fetchTurnUsageBounded is the streaming terminal-frame variant: the caller
+// accepts at most wait before sending the terminal frame. If the lookup misses
+// that budget, the async cache collector still records usage later.
+func (s *Server) fetchTurnUsageBounded(ctx context.Context, wait time.Duration, jwt, org, jamID, beforeCursor string, turnStart time.Time) *upstream.Usage {
+	if s == nil || ctx == nil || ctx.Err() != nil || wait <= 0 {
+		return nil
+	}
+	wctx, cancel := context.WithTimeout(ctx, wait)
+	defer cancel()
+	return s.fetchTurnUsage(wctx, jwt, org, jamID, beforeCursor, turnStart)
 }
 
 // findAssistantUsage returns the latest committed assistant usage after the

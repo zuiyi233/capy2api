@@ -5,7 +5,10 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"sort"
 	"strings"
+
+	"capy2api/internal/reqlog"
 )
 
 // metricsAccountLabel returns a stable, non-reversible label for an account UID
@@ -73,8 +76,11 @@ func (s *Server) baseStatusSnapshot(healthy, online, known int, accounts any, ke
 		"keys":                 keysInfo,
 		"rotations_total":      s.rotations.Load(),
 		"stream_diagnostics": map[string]any{
-			"divergences_total":  s.streamDivergences.Load(),
-			"single_block_turns": s.streamSingleBlocks.Load(),
+			"divergences_total":         s.streamDivergences.Load(),
+			"single_block_turns":        s.streamSingleBlocks.Load(),
+			"realtime_slow_drops_total": s.realtimeSlowDrops.Load(),
+			"realtime_resubscribes":     s.realtimeResubscribes.Load(),
+			"invalid_tool_calls_total":  s.invalidToolCalls.Load(),
 		},
 	}
 	if redact {
@@ -203,6 +209,12 @@ func (s *Server) renderMetrics() string {
 	counter := func(name, help string, v uint64) {
 		fmt.Fprintf(&b, "# HELP %s %s\n# TYPE %s counter\n%s %d\n", name, help, name, name, v)
 	}
+	familyGauge := func(name, help string) {
+		fmt.Fprintf(&b, "# HELP %s %s\n# TYPE %s gauge\n", name, help, name)
+	}
+	familyCounter := func(name, help string) {
+		fmt.Fprintf(&b, "# HELP %s %s\n# TYPE %s counter\n", name, help, name)
+	}
 
 	gauge("capy2api_accounts", "Loaded accounts.", float64(s.pool.Count()))
 	gauge("capy2api_healthy_accounts", "Accounts that can serve right now.", float64(healthy))
@@ -216,6 +228,13 @@ func (s *Server) renderMetrics() string {
 	counter("capy2api_sticky_wait_total", "Warm sessions that waited for their bound account.", q.StickyWaitCount)
 	counter("capy2api_sticky_wait_timeouts_total", "Warm sessions whose bound-account wait expired.", q.StickyWaitTimeouts)
 	counter("capy2api_sticky_wait_fallbacks_total", "Warm sessions that fell back to another account.", q.StickyWaitFallbacks)
+	counter("capy2api_cache_affinity_lookups_total", "New sessions that looked up a prefix cache-affinity hint.", q.CacheAffinityLookups)
+	counter("capy2api_cache_affinity_hits_total", "New sessions routed to their prefix-affine account.", q.CacheAffinityHits)
+	affinityRate := 0.0
+	if q.CacheAffinityLookups > 0 {
+		affinityRate = float64(q.CacheAffinityHits) / float64(q.CacheAffinityLookups)
+	}
+	gauge("capy2api_cache_affinity_hit_rate", "Prefix cache-affinity routing hit rate.", affinityRate)
 	counter("capy2api_rotations_total", "Account rotations during chat attempts.", s.rotations.Load())
 
 	st := s.sess.Stats()
@@ -235,25 +254,33 @@ func (s *Server) renderMetrics() string {
 	counter("capy2api_context_warnings_total", "Turns over the context warning threshold.", uint64(cs.ContextWarnings))
 	counter("capy2api_context_rotations_total", "Sessions scheduled for context-threshold rotation.", uint64(cs.ContextRotations))
 	counter("capy2api_cache_collector_failures_total", "Post-turn cache metric collection failures.", cs.Failures)
-	for name, bucket := range cs.IdleBuckets {
-		fmt.Fprintf(&b, "capy2api_idle_cache_hit_rate{bucket=%q} %g\n", name, bucket.CacheHitRate)
+	if len(cs.IdleBuckets) > 0 {
+		familyGauge("capy2api_idle_cache_hit_rate", "Observed cache hit rate by idle gap before the turn.")
+		buckets := make([]string, 0, len(cs.IdleBuckets))
+		for name := range cs.IdleBuckets {
+			buckets = append(buckets, name)
+		}
+		sort.Strings(buckets)
+		for _, name := range buckets {
+			fmt.Fprintf(&b, "capy2api_idle_cache_hit_rate{bucket=\"%s\"} %g\n", promEscapeLabel(name), cs.IdleBuckets[name].CacheHitRate)
+		}
 	}
 	hubs := s.realtimeHubStats()
 	onlineHubs := 0
 	subs := 0
-	var slowDrops uint64
 	for _, h := range hubs {
 		if h.Connected {
 			onlineHubs++
 		}
 		subs += h.Subscriptions
-		slowDrops += h.SlowDrops
 	}
 	gauge("capy2api_realtime_hubs_connected", "Persistent realtime sockets online.", float64(onlineHubs))
 	gauge("capy2api_realtime_subscriptions", "Active realtime jam subscriptions.", float64(subs))
-	counter("capy2api_realtime_slow_subscriber_drops_total", "Slow realtime subscribers dropped instead of blocking the hub.", slowDrops)
+	counter("capy2api_realtime_slow_subscriber_drops_total", "Slow realtime subscribers dropped instead of blocking the hub.", s.realtimeSlowDrops.Load())
+	counter("capy2api_realtime_resubscribes_total", "Realtime subscription retries after subscription loss.", s.realtimeResubscribes.Load())
 	counter("capy2api_stream_divergences_total", "Stream prefix divergences between realtime and public SSE.", s.streamDivergences.Load())
 	counter("capy2api_stream_single_block_turns_total", "Streaming turns whose visible content arrived as one block.", s.streamSingleBlocks.Load())
+	counter("capy2api_invalid_tool_calls_total", "Tool calls rejected as malformed upstream envelopes.", s.invalidToolCalls.Load())
 	gauge("capy2api_prewarm_jams_ready", "Prewarmed blank jams ready to consume.", float64(s.prewarmReadyCount()))
 
 	if s.tunnels != nil {
@@ -262,34 +289,87 @@ func (s *Server) renderMetrics() string {
 		counter("capy2api_tunnel_reconnects_total", "Device tunnel reconnects.", ts.Reconnects)
 	}
 
-	for _, a := range snap {
-		uid := metricsAccountLabel(a.UID)
-		fmt.Fprintf(&b, "capy2api_account_in_flight{uid=%q} %d\n", uid, a.InFlight)
-		fmt.Fprintf(&b, "capy2api_account_fails{uid=%q} %d\n", uid, a.Fails)
-		fmt.Fprintf(&b, "capy2api_account_healthy{uid=%q} %d\n", uid, boolInt(a.Healthy))
-		fmt.Fprintf(&b, "capy2api_account_p50_ms{uid=%q} %g\n", uid, a.P50Ms)
-		fmt.Fprintf(&b, "capy2api_account_p95_ms{uid=%q} %g\n", uid, a.P95Ms)
-		fmt.Fprintf(&b, "capy2api_account_ttft_p50_ms{uid=%q} %g\n", uid, a.TTFTP50Ms)
-		fmt.Fprintf(&b, "capy2api_account_ttft_p95_ms{uid=%q} %g\n", uid, a.TTFTP95Ms)
-		fmt.Fprintf(&b, "capy2api_account_success_rate{uid=%q} %g\n", uid, a.SuccessRate)
-		fmt.Fprintf(&b, "capy2api_account_requests_total{uid=%q} %d\n", uid, a.Requests)
-	}
-
-	for _, k := range s.keys.stats() {
-		fmt.Fprintf(&b, "capy2api_key_requests_total{name=%q} %d\n", k.Name, k.Accepted)
-		fmt.Fprintf(&b, "capy2api_key_rejected_total{name=%q} %d\n", k.Name, k.Rejected)
-		fmt.Fprintf(&b, "capy2api_key_in_flight{name=%q} %d\n", k.Name, k.InFlight)
-	}
-	if s.reqLog != nil {
-		for name, ks := range s.reqLog.Snapshot().ByKey {
-			fmt.Fprintf(&b, "capy2api_key_completed_total{name=%q} %d\n", name, ks.Requests)
-			fmt.Fprintf(&b, "capy2api_key_success_rate{name=%q} %g\n", name, ks.SuccessRate)
-			fmt.Fprintf(&b, "capy2api_key_avg_duration_ms{name=%q} %g\n", name, ks.AvgDurationMs)
+	sort.Slice(snap, func(i, j int) bool { return snap[i].UID < snap[j].UID })
+	if len(snap) > 0 {
+		accountLabel := func(uid string) string { return promEscapeLabel(metricsAccountLabel(uid)) }
+		familyGauge("capy2api_account_in_flight", "In-flight requests per account.")
+		for _, a := range snap {
+			fmt.Fprintf(&b, "capy2api_account_in_flight{uid=\"%s\"} %d\n", accountLabel(a.UID), a.InFlight)
+		}
+		familyGauge("capy2api_account_fails", "Consecutive failures per account.")
+		for _, a := range snap {
+			fmt.Fprintf(&b, "capy2api_account_fails{uid=\"%s\"} %d\n", accountLabel(a.UID), a.Fails)
+		}
+		familyGauge("capy2api_account_healthy", "Whether the account can serve right now.")
+		for _, a := range snap {
+			fmt.Fprintf(&b, "capy2api_account_healthy{uid=\"%s\"} %d\n", accountLabel(a.UID), boolInt(a.Healthy))
+		}
+		familyGauge("capy2api_account_p50_ms", "Account recent request duration p50.")
+		for _, a := range snap {
+			fmt.Fprintf(&b, "capy2api_account_p50_ms{uid=\"%s\"} %g\n", accountLabel(a.UID), a.P50Ms)
+		}
+		familyGauge("capy2api_account_p95_ms", "Account recent request duration p95.")
+		for _, a := range snap {
+			fmt.Fprintf(&b, "capy2api_account_p95_ms{uid=\"%s\"} %g\n", accountLabel(a.UID), a.P95Ms)
+		}
+		familyGauge("capy2api_account_ttft_p50_ms", "Account recent time to first token p50.")
+		for _, a := range snap {
+			fmt.Fprintf(&b, "capy2api_account_ttft_p50_ms{uid=\"%s\"} %g\n", accountLabel(a.UID), a.TTFTP50Ms)
+		}
+		familyGauge("capy2api_account_ttft_p95_ms", "Account recent time to first token p95.")
+		for _, a := range snap {
+			fmt.Fprintf(&b, "capy2api_account_ttft_p95_ms{uid=\"%s\"} %g\n", accountLabel(a.UID), a.TTFTP95Ms)
+		}
+		familyGauge("capy2api_account_success_rate", "Account recent success rate.")
+		for _, a := range snap {
+			fmt.Fprintf(&b, "capy2api_account_success_rate{uid=\"%s\"} %g\n", accountLabel(a.UID), a.SuccessRate)
+		}
+		familyCounter("capy2api_account_requests_total", "Requests served by each account.")
+		for _, a := range snap {
+			fmt.Fprintf(&b, "capy2api_account_requests_total{uid=\"%s\"} %d\n", accountLabel(a.UID), a.Requests)
 		}
 	}
 
-	if s.reqLog != nil {
-		rs := s.reqLog.Snapshot()
+	keys := s.keys.stats()
+	sort.Slice(keys, func(i, j int) bool { return keys[i].Name < keys[j].Name })
+	if len(keys) > 0 {
+		familyCounter("capy2api_key_requests_total", "Authenticated requests accepted per API key name.")
+		for _, k := range keys {
+			fmt.Fprintf(&b, "capy2api_key_requests_total{name=\"%s\"} %d\n", promEscapeLabel(k.Name), k.Accepted)
+		}
+		familyCounter("capy2api_key_rejected_total", "Rejected requests per API key name.")
+		for _, k := range keys {
+			fmt.Fprintf(&b, "capy2api_key_rejected_total{name=\"%s\"} %d\n", promEscapeLabel(k.Name), k.Rejected)
+		}
+		familyGauge("capy2api_key_in_flight", "In-flight requests per API key name.")
+		for _, k := range keys {
+			fmt.Fprintf(&b, "capy2api_key_in_flight{name=\"%s\"} %d\n", promEscapeLabel(k.Name), k.InFlight)
+		}
+	}
+
+	var rs reqlog.Snapshot
+	hasRS := s.reqLog != nil
+	if hasRS {
+		rs = s.reqLog.Snapshot()
+		if len(rs.ByKey) > 0 {
+			names := make([]string, 0, len(rs.ByKey))
+			for name := range rs.ByKey {
+				names = append(names, name)
+			}
+			sort.Strings(names)
+			familyCounter("capy2api_key_completed_total", "Completed requests per API key name.")
+			for _, name := range names {
+				fmt.Fprintf(&b, "capy2api_key_completed_total{name=\"%s\"} %d\n", promEscapeLabel(name), rs.ByKey[name].Requests)
+			}
+			familyGauge("capy2api_key_success_rate", "Completed request success rate per API key name.")
+			for _, name := range names {
+				fmt.Fprintf(&b, "capy2api_key_success_rate{name=\"%s\"} %g\n", promEscapeLabel(name), rs.ByKey[name].SuccessRate)
+			}
+			familyGauge("capy2api_key_avg_duration_ms", "Average duration per API key name.")
+			for _, name := range names {
+				fmt.Fprintf(&b, "capy2api_key_avg_duration_ms{name=\"%s\"} %g\n", promEscapeLabel(name), rs.ByKey[name].AvgDurationMs)
+			}
+		}
 		counter("capy2api_requests_completed_total", "Completed chat requests.", uint64(rs.Completed))
 		counter("capy2api_requests_succeeded_total", "Successful chat requests.", uint64(rs.Succeeded))
 		counter("capy2api_requests_failed_total", "Failed chat requests.", uint64(rs.Failed))
@@ -300,13 +380,85 @@ func (s *Server) renderMetrics() string {
 		gauge("capy2api_ttfb_p95_ms", "Time to first byte p95.", rs.TTFP95Ms)
 		gauge("capy2api_ttft_p50_ms", "Time to first model output token p50.", rs.TTFTP50Ms)
 		gauge("capy2api_ttft_p95_ms", "Time to first model output token p95.", rs.TTFTP95Ms)
-		for model, ms := range rs.ByModel {
-			fmt.Fprintf(&b, "capy2api_model_requests_total{model=%q} %d\n", model, ms.Requests)
-			fmt.Fprintf(&b, "capy2api_model_ttft_p50_ms{model=%q} %g\n", model, ms.TTFTP50Ms)
-			fmt.Fprintf(&b, "capy2api_model_ttft_p95_ms{model=%q} %g\n", model, ms.TTFTP95Ms)
-		}
 		gauge("capy2api_request_cache_hit_rate", "Recent requests cache hit rate.", rs.CacheHitRate)
 		gauge("capy2api_request_context_used_avg", "Recent requests average context tokens.", rs.ContextUsedAvg)
+		if len(rs.ByModel) > 0 {
+			models := make([]string, 0, len(rs.ByModel))
+			for model := range rs.ByModel {
+				models = append(models, model)
+			}
+			sort.Strings(models)
+			familyCounter("capy2api_model_requests_total", "Recent requests per served model.")
+			for _, model := range models {
+				fmt.Fprintf(&b, "capy2api_model_requests_total{model=\"%s\"} %d\n", promEscapeLabel(model), rs.ByModel[model].Requests)
+			}
+			familyGauge("capy2api_model_ttft_p50_ms", "Time to first model output token p50 by model.")
+			for _, model := range models {
+				fmt.Fprintf(&b, "capy2api_model_ttft_p50_ms{model=\"%s\"} %g\n", promEscapeLabel(model), rs.ByModel[model].TTFTP50Ms)
+			}
+			familyGauge("capy2api_model_ttft_p95_ms", "Time to first model output token p95 by model.")
+			for _, model := range models {
+				fmt.Fprintf(&b, "capy2api_model_ttft_p95_ms{model=\"%s\"} %g\n", promEscapeLabel(model), rs.ByModel[model].TTFTP95Ms)
+			}
+			familyGauge("capy2api_model_cache_hit_rate", "Prompt cache hit rate by model.")
+			for _, model := range models {
+				fmt.Fprintf(&b, "capy2api_model_cache_hit_rate{model=\"%s\"} %g\n", promEscapeLabel(model), rs.ByModel[model].CacheHitRate)
+			}
+			familyCounter("capy2api_model_cache_input_tokens_total", "Observed input tokens by model.")
+			for _, model := range models {
+				fmt.Fprintf(&b, "capy2api_model_cache_input_tokens_total{model=\"%s\"} %d\n", promEscapeLabel(model), rs.ByModel[model].CacheInputTokens)
+			}
+			familyCounter("capy2api_model_cache_read_tokens_total", "Observed cache-read tokens by model.")
+			for _, model := range models {
+				fmt.Fprintf(&b, "capy2api_model_cache_read_tokens_total{model=\"%s\"} %d\n", promEscapeLabel(model), rs.ByModel[model].CacheReadTokens)
+			}
+			familyCounter("capy2api_model_stream_turns_total", "Streaming turns by model.")
+			for _, model := range models {
+				fmt.Fprintf(&b, "capy2api_model_stream_turns_total{model=\"%s\"} %d\n", promEscapeLabel(model), rs.ByModel[model].StreamTurns)
+			}
+			familyCounter("capy2api_model_stream_content_chunks_total", "Visible content chunks delivered by model.")
+			for _, model := range models {
+				fmt.Fprintf(&b, "capy2api_model_stream_content_chunks_total{model=\"%s\"} %d\n", promEscapeLabel(model), rs.ByModel[model].ContentChunksTotal)
+			}
+			familyCounter("capy2api_model_stream_one_block_turns_total", "Streaming turns whose content arrived as one block, by model.")
+			for _, model := range models {
+				fmt.Fprintf(&b, "capy2api_model_stream_one_block_turns_total{model=\"%s\"} %d\n", promEscapeLabel(model), rs.ByModel[model].OneBlockTurns)
+			}
+			familyCounter("capy2api_model_stream_reconnects_total", "Public SSE reconnects by model.")
+			for _, model := range models {
+				fmt.Fprintf(&b, "capy2api_model_stream_reconnects_total{model=\"%s\"} %d\n", promEscapeLabel(model), rs.ByModel[model].ReconnectsTotal)
+			}
+			familyCounter("capy2api_model_stream_divergences_total", "Stream prefix divergences by model.")
+			for _, model := range models {
+				fmt.Fprintf(&b, "capy2api_model_stream_divergences_total{model=\"%s\"} %d\n", promEscapeLabel(model), rs.ByModel[model].DivergencesTotal)
+			}
+		}
+	}
+	return b.String()
+}
+
+// promEscapeLabel escapes a label value per the Prometheus exposition format:
+// only backslash, double quote, and newline have escapes; other control
+// characters are replaced with spaces so the line remains parseable.
+func promEscapeLabel(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		switch r {
+		case '\\':
+			b.WriteString(`\\`)
+		case '"':
+			b.WriteString(`\"`)
+		case '\n':
+			b.WriteString(`\n`)
+		case '\r', '\t':
+			b.WriteByte(' ')
+		default:
+			if r < 0x20 || r == 0x7f {
+				b.WriteByte(' ')
+			} else {
+				b.WriteRune(r)
+			}
+		}
 	}
 	return b.String()
 }

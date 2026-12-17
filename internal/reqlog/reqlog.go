@@ -197,6 +197,20 @@ type ModelStats struct {
 	TTFTSamples   int     `json:"ttft_samples"`
 	TTFTP50Ms     float64 `json:"ttft_p50_ms"`
 	TTFTP95Ms     float64 `json:"ttft_p95_ms"`
+
+	// Prompt-cache accounting for recent requests of this model.
+	CacheSamples     int     `json:"cache_samples"`
+	CacheInputTokens int64   `json:"cache_input_tokens"`
+	CacheReadTokens  int64   `json:"cache_read_tokens"`
+	CacheHitRate     float64 `json:"cache_hit_rate"`
+
+	// Streaming diagnostics for recent requests of this model.
+	StreamTurns        int64 `json:"stream_turns"`
+	ContentChunksTotal int64 `json:"content_chunks_total"`
+	ReasoningChunks    int64 `json:"reasoning_chunks_total"`
+	OneBlockTurns      int64 `json:"one_block_turns"`
+	ReconnectsTotal    int64 `json:"reconnects_total"`
+	DivergencesTotal   int64 `json:"divergences_total"`
 }
 
 type keyAccum struct {
@@ -415,10 +429,19 @@ func (r *Recorder) Snapshot() Snapshot {
 	var cacheSamples int
 	var ctxUsedSum int64
 	type modelAccum struct {
-		requests int64
-		ok       int64
-		durSum   int64
-		ttfts    []float64
+		requests     int64
+		ok           int64
+		durSum       int64
+		ttfts        []float64
+		cacheSamples int
+		cacheIn      int64
+		cacheRead    int64
+		streamTurns  int64
+		contentChunk int64
+		reasonChunk  int64
+		oneBlock     int64
+		reconnects   int64
+		divergences  int64
 	}
 	byModel := map[string]*modelAccum{}
 	for _, e := range out.Recent {
@@ -435,6 +458,21 @@ func (r *Recorder) Snapshot() Snapshot {
 			acc.durSum += e.DurationMs
 			if e.TTFTMs > 0 {
 				acc.ttfts = append(acc.ttfts, float64(e.TTFTMs))
+			}
+			if e.CacheInputTokens > 0 {
+				acc.cacheSamples++
+				acc.cacheIn += int64(e.CacheInputTokens)
+				acc.cacheRead += int64(e.CacheReadTokens)
+			}
+			if e.Stream {
+				acc.streamTurns++
+				acc.contentChunk += int64(e.ContentChunks)
+				acc.reasonChunk += int64(e.ReasoningChunks)
+				if e.StreamOneBlock {
+					acc.oneBlock++
+				}
+				acc.reconnects += int64(e.StreamReconnects)
+				acc.divergences += int64(e.StreamDivergences)
 			}
 		}
 		if e.CacheInputTokens > 0 {
@@ -486,10 +524,22 @@ func (r *Recorder) Snapshot() Snapshot {
 		out.ByModel = make(map[string]ModelStats, len(byModel))
 		for model, acc := range byModel {
 			ms := ModelStats{
-				Requests:    acc.requests,
-				Succeeded:   acc.ok,
-				Failed:      acc.requests - acc.ok,
-				TTFTSamples: len(acc.ttfts),
+				Requests:           acc.requests,
+				Succeeded:          acc.ok,
+				Failed:             acc.requests - acc.ok,
+				TTFTSamples:        len(acc.ttfts),
+				CacheSamples:       acc.cacheSamples,
+				CacheInputTokens:   acc.cacheIn,
+				CacheReadTokens:    acc.cacheRead,
+				StreamTurns:        acc.streamTurns,
+				ContentChunksTotal: acc.contentChunk,
+				ReasoningChunks:    acc.reasonChunk,
+				OneBlockTurns:      acc.oneBlock,
+				ReconnectsTotal:    acc.reconnects,
+				DivergencesTotal:   acc.divergences,
+			}
+			if acc.cacheIn > 0 {
+				ms.CacheHitRate = float64(acc.cacheRead) / float64(acc.cacheIn)
 			}
 			if acc.requests > 0 {
 				ms.SuccessRate = float64(acc.ok) / float64(acc.requests)

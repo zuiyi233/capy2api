@@ -143,7 +143,7 @@ type cacheOutcome struct {
 }
 
 // recordCacheObs applies one completed turn's usage/context accounting.
-func (s *Server) recordCacheObs(accUID string, fresh bool, usage *upstream.Usage, cu *upstream.ContextUsage, idleGapMs int64) cacheOutcome {
+func (s *Server) recordCacheObs(accUID string, fresh bool, usage *upstream.Usage, cu *upstream.ContextUsage, idleGapMs int64, affinityKey string) cacheOutcome {
 	var out cacheOutcome
 	hit := false
 	if usage == nil && cu == nil {
@@ -208,6 +208,9 @@ func (s *Server) recordCacheObs(accUID string, fresh bool, usage *upstream.Usage
 	s.cacheMu.Unlock()
 	if usage != nil && usage.InputTokens > 0 && fresh && s.pool != nil {
 		s.pool.NoteFreshCache(accUID, hit)
+		if hit && affinityKey != "" {
+			s.pool.RecordCacheAffinity(affinityKey, accUID)
+		}
 	}
 	return out
 }
@@ -272,7 +275,7 @@ func (s *Server) cacheStatsSnapshot() CacheStats {
 
 // collectTurnCache fetches usage and context accounting asynchronously after a
 // turn finishes. It never runs on the response path.
-func (s *Server) collectTurnCache(acc *store.Account, jwt, org, jamID, key, reqID string, fresh bool, beforeCursor string, idleGapMs int64, turnStart time.Time, knownUsage *upstream.Usage) {
+func (s *Server) collectTurnCache(acc *store.Account, jwt, org, jamID, key, reqID string, fresh bool, beforeCursor string, idleGapMs int64, turnStart time.Time, knownUsage *upstream.Usage, affinityKey string) {
 	if !s.cacheMetricsEnabled() || acc == nil || jamID == "" {
 		return
 	}
@@ -297,7 +300,7 @@ func (s *Server) collectTurnCache(acc *store.Account, jwt, org, jamID, key, reqI
 			s.recordCacheCollectorError(fmt.Errorf("cache metrics req=%s: events=%v context=%v", reqID, evErr, cuErr))
 			return
 		}
-		outcome := s.recordCacheObs(uid, fresh, usage, cu, idleGapMs)
+		outcome := s.recordCacheObs(uid, fresh, usage, cu, idleGapMs, affinityKey)
 		if cu != nil && cu.UsedTokens > 0 {
 			bound := s.sess.observeJam(key, jamID, cu.UsedTokens, cu.BudgetTokens, outcome.rotate)
 			if outcome.warn {

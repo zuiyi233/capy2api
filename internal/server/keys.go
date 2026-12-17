@@ -17,8 +17,18 @@ import (
 // keyIdentity is the authenticated caller for one request.
 type keyIdentity struct {
 	name   string
+	scope  string          // stable key namespace for sessions/responses
 	models map[string]bool // nil = all models allowed
 	state  *keyState       // nil for legacy/open identities (no limits)
+}
+
+// keyScope derives a stable namespace from the secret key material rather than
+// its display name: renaming a key must not orphan sticky sessions or stored
+// response mappings, and two keys can never collide.
+func keyScope(key string) string {
+	sum := sha256.Sum256([]byte(key))
+	const scopeHexLen = 16
+	return "key-" + fmt.Sprintf("%x", sum[:scopeHexLen])
 }
 
 func (id *keyIdentity) allowsModel(model string) bool {
@@ -44,7 +54,8 @@ func identityFrom(ctx context.Context) *keyIdentity {
 
 // keyState is the mutable limiter state for one named key.
 type keyState struct {
-	spec config.APIKeySpec
+	spec  config.APIKeySpec
+	scope string
 
 	mu         sync.Mutex
 	tokens     float64
@@ -120,7 +131,8 @@ func (g *keyGate) rebuild(specs []config.APIKeySpec) {
 	states := make([]*keyState, 0, len(specs))
 	byHash := make(map[[32]byte]*keyState, len(specs))
 	for _, sp := range specs {
-		st := &keyState{spec: sp}
+		scope := keyScope(sp.Key)
+		st := &keyState{spec: sp, scope: scope}
 		states = append(states, st)
 		if sp.Key != "" {
 			byHash[sha256.Sum256([]byte(sp.Key))] = st
@@ -156,19 +168,26 @@ func (g *keyGate) authenticate(r *http.Request) (*keyIdentity, bool) {
 	token := bearerToken(r)
 	g.mu.RLock()
 	defer g.mu.RUnlock()
+	// Check the master key first: even if a malformed config somehow carried a
+	// named key with the same secret, the master credential must never be
+	// shadowed (for example by a disabled named entry).
+	if g.legacy != "" && token != "" && secureEqual(token, g.legacy) {
+		return &keyIdentity{name: "default", scope: "default"}, true
+	}
 	if token != "" && len(g.byHash) > 0 {
 		if st, ok := g.byHash[sha256.Sum256([]byte(token))]; ok {
 			if st.spec.Disabled {
 				return nil, false
 			}
-			return &keyIdentity{name: st.spec.Name, models: toModelSet(st.spec.Models), state: st}, true
+			scope := st.scope
+			if scope == "" {
+				scope = keyScope(st.spec.Key)
+			}
+			return &keyIdentity{name: st.spec.Name, scope: scope, models: toModelSet(st.spec.Models), state: st}, true
 		}
 	}
 	if g.legacy != "" {
-		if !secureEqual(token, g.legacy) {
-			return nil, false
-		}
-		return &keyIdentity{name: "default"}, true
+		return nil, false
 	}
 	if len(g.states) > 0 {
 		// Named keys are configured and no legacy key exists: an unmatched or
@@ -278,31 +297,9 @@ func (s *Server) APIKeys() []config.APIKeySpec {
 // SetAPIKeys validates and installs a named key list, updating the live gate
 // and the in-memory config.
 func (s *Server) SetAPIKeys(specs []config.APIKeySpec) error {
-	clean := make([]config.APIKeySpec, 0, len(specs))
-	names := map[string]bool{}
-	keys := map[string]bool{}
-	for i, sp := range specs {
-		sp.Name = strings.TrimSpace(sp.Name)
-		sp.Key = strings.TrimSpace(sp.Key)
-		if sp.Name == "" {
-			return fmt.Errorf("api_keys[%d]: name is required", i)
-		}
-		if sp.Key == "" {
-			return fmt.Errorf("api_keys[%d] %q: key is required", i, sp.Name)
-		}
-		if names[sp.Name] {
-			return fmt.Errorf("api_keys[%d]: duplicate name %q", i, sp.Name)
-		}
-		if keys[sp.Key] {
-			return fmt.Errorf("api_keys[%d] %q: duplicate key", i, sp.Name)
-		}
-		if sp.RPM < 0 || sp.MaxConcurrent < 0 {
-			return fmt.Errorf("api_keys[%d] %q: limits must be >= 0", i, sp.Name)
-		}
-		names[sp.Name] = true
-		keys[sp.Key] = true
-		sp.Models = append([]string(nil), sp.Models...)
-		clean = append(clean, sp)
+	clean, err := config.ValidateAPIKeys(s.keys.legacy, specs)
+	if err != nil {
+		return err
 	}
 	s.cfg.SetAPIKeys(clean)
 	s.keys.rebuild(clean)

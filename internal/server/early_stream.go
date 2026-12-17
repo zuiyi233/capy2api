@@ -271,6 +271,20 @@ func feedRealtimeDelta(ctx context.Context, early *earlyStream, tracker *realtim
 	return nil
 }
 
+func sleepContext(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return ctx.Err() == nil
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return ctx.Err() == nil
+	}
+}
+
 // runRealtimeEarly attaches to Capy's realtime gateway in the background and
 // forwards message_user answer deltas. With persistent mode it reuses the
 // account's shared WebSocket hub; otherwise it dials one socket per request.
@@ -299,33 +313,58 @@ func (s *Server) runRealtimeEarly(ctx context.Context, acc *store.Account, jwt s
 		case <-ctx.Done():
 			return
 		}
-		subCtx, cancel := context.WithTimeout(ctx, 9*time.Second)
-		sub, err := hub.Subscribe(subCtx, jamID)
-		cancel()
-		if err != nil {
-			if ctx.Err() == nil {
-				log.Printf("chat: realtime hub subscribe jam=%s req=%s: %v", jamID, reqIDFromCtx(ctx), err)
+		const maxRealtimeResubscribes = 2
+		for attempt := 0; attempt <= maxRealtimeResubscribes; attempt++ {
+			if ctx.Err() != nil {
+				return
 			}
-			return
-		}
-		notify(true)
-		defer sub.Cancel()
-		tracker := realtime.NewFinalTextTracker()
-		for {
-			select {
-			case d := <-sub.Deltas():
-				if err := feedRealtimeDelta(ctx, early, tracker, d); err != nil {
+			subCtx, cancel := context.WithTimeout(ctx, 9*time.Second)
+			sub, err := hub.Subscribe(subCtx, jamID)
+			cancel()
+			if err != nil {
+				if ctx.Err() != nil {
 					return
 				}
-			case <-sub.Lost():
-				if ctx.Err() == nil {
-					log.Printf("chat: realtime hub subscription lost jam=%s req=%s", jamID, reqIDFromCtx(ctx))
+				log.Printf("chat: realtime hub subscribe jam=%s req=%s attempt=%d: %v", jamID, reqIDFromCtx(ctx), attempt+1, err)
+				if attempt < maxRealtimeResubscribes {
+					if !sleepContext(ctx, time.Duration(attempt+1)*150*time.Millisecond) {
+						return
+					}
+					s.realtimeResubscribes.Add(1)
+					continue
 				}
 				return
-			case <-ctx.Done():
+			}
+			notify(true)
+			tracker := realtime.NewFinalTextTracker()
+			lost := false
+			for !lost {
+				select {
+				case d := <-sub.Deltas():
+					if err := feedRealtimeDelta(ctx, early, tracker, d); err != nil {
+						sub.Cancel()
+						return
+					}
+				case <-sub.Lost():
+					if ctx.Err() == nil {
+						log.Printf("chat: realtime hub subscription lost jam=%s req=%s attempt=%d", jamID, reqIDFromCtx(ctx), attempt+1)
+					}
+					lost = true
+				case <-ctx.Done():
+					sub.Cancel()
+					return
+				}
+			}
+			sub.Cancel()
+			if ctx.Err() != nil || attempt == maxRealtimeResubscribes {
+				return
+			}
+			s.realtimeResubscribes.Add(1)
+			if !sleepContext(ctx, time.Duration(attempt+1)*150*time.Millisecond) {
 				return
 			}
 		}
+		return
 	}
 
 	conn, err := realtime.Dial(ctx, s.cfg.Realtime.URL, jwt)

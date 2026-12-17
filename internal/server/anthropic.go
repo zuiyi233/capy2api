@@ -57,6 +57,7 @@ type anthropicBlock struct {
 	Content   json.RawMessage `json:"content"`
 	IsError   bool            `json:"is_error"`
 	Thinking  string          `json:"thinking"`
+	Title     string          `json:"title"`
 	Source    struct {
 		Type      string `json:"type"`
 		MediaType string `json:"media_type"`
@@ -65,16 +66,60 @@ type anthropicBlock struct {
 	} `json:"source"`
 }
 
-func anthropicImage(b anthropicBlock) chatImage {
+func anthropicDocument(b anthropicBlock) chatImage {
 	src := b.Source
-	mediaType := strings.TrimSpace(src.MediaType)
-	if strings.EqualFold(strings.TrimSpace(src.Type), "base64") || strings.TrimSpace(src.Data) != "" {
+	mediaType := normalizeMimeType(src.MediaType)
+	out := chatImage{Kind: "file", Filename: strings.TrimSpace(b.Title), MediaType: mediaType}
+	switch strings.ToLower(strings.TrimSpace(src.Type)) {
+	case "base64":
 		data := strings.TrimSpace(src.Data)
-		if data != "" {
+		if data == "" {
+			return chatImage{Kind: "file", URL: "unsupported://anthropic-document/empty", MediaType: mediaType}
+		}
+		if mediaType == "" {
+			mediaType = "application/octet-stream"
+		}
+		out.MediaType = mediaType
+		out.URL = "data:" + mediaType + ";base64," + data
+	case "text":
+		if mediaType == "" {
+			mediaType = "text/plain"
+		}
+		out.MediaType = mediaType
+		out.URL = "data:" + mediaType + ";base64," + base64.StdEncoding.EncodeToString([]byte(src.Data))
+	case "url":
+		u := strings.TrimSpace(src.URL)
+		if u == "" {
+			return chatImage{Kind: "file", URL: "unsupported://anthropic-document/empty", MediaType: mediaType}
+		}
+		out.URL = u
+	default:
+		if data := strings.TrimSpace(src.Data); data != "" {
 			if mediaType == "" {
 				mediaType = "application/octet-stream"
 			}
-			return chatImage{URL: "data:" + mediaType + ";base64," + data, MediaType: mediaType}
+			out.MediaType = mediaType
+			out.URL = "data:" + mediaType + ";base64," + data
+		} else if u := strings.TrimSpace(src.URL); u != "" {
+			out.URL = u
+		} else {
+			out.URL = "unsupported://anthropic-document/" + strings.TrimSpace(src.Type)
+		}
+	}
+	return out
+}
+
+func anthropicImage(b anthropicBlock) chatImage {
+	src := b.Source
+	mediaType := normalizeMimeType(src.MediaType)
+	if strings.EqualFold(strings.TrimSpace(src.Type), "base64") || strings.TrimSpace(src.Data) != "" {
+		data := strings.TrimSpace(src.Data)
+		if data != "" {
+			uriType := mediaType
+			if uriType == "" {
+				uriType = "application/octet-stream"
+			}
+			return chatImage{URL: "data:" + uriType + ";base64," + data, MediaType: mediaType}
 		}
 	}
 	if u := strings.TrimSpace(src.URL); u != "" {
@@ -167,6 +212,7 @@ func anthropicToChat(ar *anthropicRequest) (*chatRequest, error) {
 		// role=tool messages, text blocks stay in one user message after them.
 		var textParts []string
 		var images []chatImage
+		var files []chatImage
 		for _, b := range blocks {
 			switch b.Type {
 			case "tool_result":
@@ -185,13 +231,16 @@ func anthropicToChat(ar *anthropicRequest) (*chatRequest, error) {
 				}
 			case "image":
 				images = append(images, anthropicImage(b))
+			case "document":
+				files = append(files, anthropicDocument(b))
 			}
 		}
-		if len(textParts) > 0 || len(images) > 0 {
+		if len(textParts) > 0 || len(images) > 0 || len(files) > 0 {
 			req.Messages = append(req.Messages, chatMessage{
 				Role:    role,
 				Content: jsonString(strings.Join(textParts, "\n\n")),
 				Images:  images,
+				Files:   files,
 			})
 		}
 	}
@@ -369,6 +418,7 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 	r, cancel := s.bindChatContext(r, res)
 	defer cancel()
 	if creq.Stream {
+		creq.wantStreamUsage = true
 		s.runStreamChat(w, r, creq, model, key, func(st *sseStream) chatStreamSink {
 			sink := newAnthropicSink(st, model)
 			sink.req = creq

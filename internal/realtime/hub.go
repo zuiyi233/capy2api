@@ -26,6 +26,15 @@ type hubSub struct {
 
 func (s *hubSub) markLost() { s.once.Do(func() { close(s.lost) }) }
 
+func (s *hubSub) isLost() bool {
+	select {
+	case <-s.lost:
+		return true
+	default:
+		return false
+	}
+}
+
 // Deltas streams realtime delta messages for the subscribed jam.
 func (s *hubSub) Deltas() <-chan Delta { return s.ch }
 
@@ -52,8 +61,18 @@ type Hub struct {
 	pending    map[string]map[int]chan error
 	nextID     int
 	slowDrops  uint64
+	onSlowDrop func()
 	closed     bool
 	closedCh   chan struct{}
+}
+
+// SetOnSlowDrop installs a callback invoked whenever a slow subscriber is
+// dropped. The server uses it to keep a process-wide monotonic counter that
+// survives hub recreation.
+func (h *Hub) SetOnSlowDrop(fn func()) {
+	h.mu.Lock()
+	h.onSlowDrop = fn
+	h.mu.Unlock()
 }
 
 // NewHub builds a persistent realtime hub. token supplies a fresh Clerk
@@ -76,76 +95,119 @@ func (h *Hub) Subscribe(ctx context.Context, jamID string) (*hubSub, error) {
 	if jamID == "" {
 		return nil, errors.New("realtime: empty jam id")
 	}
-	h.mu.Lock()
-	if h.closed {
-		h.mu.Unlock()
-		return nil, ErrHubClosed
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	h.nextID++
-	sub := &hubSub{
-		id:   h.nextID,
-		jam:  jamID,
-		ch:   make(chan Delta, 256),
-		lost: make(chan struct{}),
-		hub:  h,
-	}
-	if h.subs[jamID] == nil {
-		h.subs[jamID] = map[int]*hubSub{}
-	}
-	h.subs[jamID][sub.id] = sub
-	h.mu.Unlock()
-
-	c, err := h.ensureConn(ctx)
-	if err != nil {
-		h.unsubscribe(sub)
-		return nil, err
-	}
-
-	h.mu.Lock()
-	if h.subscribed[jamID] {
-		h.mu.Unlock()
-		return sub, nil
-	}
-	waiterID := h.nextID + 1
-	h.nextID++
-	ack := make(chan error, 1)
-	if h.pending[jamID] == nil {
-		h.pending[jamID] = map[int]chan error{}
-	}
-	h.pending[jamID][waiterID] = ack
-	h.mu.Unlock()
-
-	if err := c.write(ctx, map[string]any{
-		"type":   "subscribe",
-		"scopes": []string{"jam:" + jamID},
-	}); err != nil {
-		h.failWaiter(jamID, waiterID, err)
-		h.unsubscribe(sub)
-		return nil, err
-	}
-
-	// A freshly allocated jam may not yet exist when the first subscription arrives.
-	retry := time.AfterFunc(1300*time.Millisecond, func() {
-		if ctx.Err() == nil {
-			_ = c.write(ctx, map[string]any{"type": "subscribe", "scopes": []string{"jam:" + jamID}})
+	const maxAttempts = 3
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
-	})
-	defer retry.Stop()
-	select {
-	case aerr := <-ack:
-		if aerr != nil {
+		c, err := h.ensureConn(ctx)
+		if err != nil {
+			return nil, err
+		}
+		h.mu.Lock()
+		if h.closed {
+			h.mu.Unlock()
+			return nil, ErrHubClosed
+		}
+		if h.conn != c {
+			// The connection was replaced or lost while ensureConn was returning;
+			// retry against the current connection rather than registering a
+			// subscription on a dead socket.
+			h.mu.Unlock()
+			lastErr = errors.New("realtime: connection changed")
+			continue
+		}
+		h.nextID++
+		sub := &hubSub{
+			id:   h.nextID,
+			jam:  jamID,
+			ch:   make(chan Delta, 256),
+			lost: make(chan struct{}),
+			hub:  h,
+		}
+		if h.subs[jamID] == nil {
+			h.subs[jamID] = map[int]*hubSub{}
+		}
+		h.subs[jamID][sub.id] = sub
+		if h.subscribed[jamID] {
+			lost := sub.isLost()
+			h.mu.Unlock()
+			if lost {
+				lastErr = errors.New("realtime: subscription lost")
+				continue
+			}
+			return sub, nil
+		}
+		waiterID := h.nextID + 1
+		h.nextID++
+		ack := make(chan error, 1)
+		if h.pending[jamID] == nil {
+			h.pending[jamID] = map[int]chan error{}
+		}
+		h.pending[jamID][waiterID] = ack
+		h.mu.Unlock()
+
+		if err := c.write(ctx, map[string]any{
+			"type":   "subscribe",
+			"scopes": []string{"jam:" + jamID},
+		}); err != nil {
+			h.failWaiter(jamID, waiterID, err)
 			h.unsubscribe(sub)
-			return nil, aerr
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			// The socket failed before the subscribe frame was written; clear it
+			// so the next attempt dials a fresh connection.
+			h.connLost(c)
+			lastErr = err
+			continue
 		}
-		return sub, nil
-	case <-ctx.Done():
-		h.failWaiter(jamID, waiterID, ctx.Err())
-		h.unsubscribe(sub)
-		return nil, ctx.Err()
-	case <-h.closedCh:
-		h.unsubscribe(sub)
-		return nil, ErrHubClosed
+
+		// A freshly allocated jam may not yet exist when the first subscription arrives.
+		retry := time.AfterFunc(1300*time.Millisecond, func() {
+			if ctx.Err() == nil {
+				_ = c.write(ctx, map[string]any{"type": "subscribe", "scopes": []string{"jam:" + jamID}})
+			}
+		})
+		select {
+		case aerr := <-ack:
+			retry.Stop()
+			if aerr != nil {
+				h.unsubscribe(sub)
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				lastErr = aerr
+				continue
+			}
+			h.mu.Lock()
+			lost := sub.isLost()
+			h.mu.Unlock()
+			if lost {
+				lastErr = errors.New("realtime: subscription lost after subscribe")
+				continue
+			}
+			return sub, nil
+		case <-ctx.Done():
+			retry.Stop()
+			h.failWaiter(jamID, waiterID, ctx.Err())
+			h.unsubscribe(sub)
+			return nil, ctx.Err()
+		case <-h.closedCh:
+			retry.Stop()
+			h.failWaiter(jamID, waiterID, ErrHubClosed)
+			h.unsubscribe(sub)
+			return nil, ErrHubClosed
+		}
 	}
+	if lastErr == nil {
+		lastErr = errors.New("realtime: subscribe failed")
+	}
+	return nil, lastErr
 }
 
 func (h *Hub) failWaiter(jamID string, id int, err error) {
@@ -175,8 +237,8 @@ func (h *Hub) unsubscribe(sub *hubSub) {
 			delete(h.subs, sub.jam)
 		}
 	}
-	h.mu.Unlock()
 	sub.markLost()
+	h.mu.Unlock()
 }
 
 func (h *Hub) ensureConn(ctx context.Context) (*Conn, error) {
@@ -282,13 +344,18 @@ func (h *Hub) dropSlowSubscriber(sub *hubSub) {
 			}
 		}
 	}
+	var cb func()
 	if removed {
 		h.slowDrops++
+		sub.markLost()
+		cb = h.onSlowDrop
 	}
 	h.mu.Unlock()
 	if removed {
 		log.Printf("realtime: dropping slow subscriber jam=%s id=%d", sub.jam, sub.id)
-		sub.markLost()
+		if cb != nil {
+			cb()
+		}
 	}
 }
 
@@ -328,10 +395,9 @@ func (h *Hub) connLost(c *Conn) {
 	h.subscribed = map[string]bool{}
 	pending := h.pending
 	h.pending = map[string]map[int]chan error{}
-	var subs []*hubSub
 	for _, m := range h.subs {
 		for _, sub := range m {
-			subs = append(subs, sub)
+			sub.markLost()
 		}
 	}
 	h.subs = map[string]map[int]*hubSub{}
@@ -345,9 +411,6 @@ func (h *Hub) connLost(c *Conn) {
 			default:
 			}
 		}
-	}
-	for _, sub := range subs {
-		sub.markLost()
 	}
 	c.Close()
 }
@@ -382,10 +445,12 @@ func (h *Hub) Close() {
 	close(h.closedCh)
 	c := h.conn
 	h.conn = nil
-	var subs []*hubSub
+	h.subscribed = map[string]bool{}
+	pending := h.pending
+	h.pending = map[string]map[int]chan error{}
 	for _, m := range h.subs {
 		for _, sub := range m {
-			subs = append(subs, sub)
+			sub.markLost()
 		}
 	}
 	h.subs = map[string]map[int]*hubSub{}
@@ -393,7 +458,12 @@ func (h *Hub) Close() {
 	if c != nil {
 		c.Close()
 	}
-	for _, sub := range subs {
-		sub.markLost()
+	for _, waiters := range pending {
+		for _, ack := range waiters {
+			select {
+			case ack <- ErrHubClosed:
+			default:
+			}
+		}
 	}
 }

@@ -109,8 +109,9 @@ func responsesToChat(rr *responsesRequest) (*chatRequest, error) {
 				if role == "" {
 					role = "user"
 				}
-				text, images := responsesContentParts(it.Content)
-				if text == "" && (role != "user" || len(images) == 0) {
+				text, attachments := responsesContentParts(it.Content)
+				images, files := splitAttachments(attachments)
+				if text == "" && (role != "user" || len(attachments) == 0) {
 					continue
 				}
 				if role == "developer" || role == "system" {
@@ -118,7 +119,7 @@ func responsesToChat(rr *responsesRequest) (*chatRequest, error) {
 				} else if role == "assistant" {
 					req.Messages = append(req.Messages, chatMessage{Role: "assistant", Content: jsonString(text)})
 				} else {
-					req.Messages = append(req.Messages, chatMessage{Role: "user", Content: jsonString(text), Images: images})
+					req.Messages = append(req.Messages, chatMessage{Role: "user", Content: jsonString(text), Images: images, Files: files})
 				}
 			case "function_call", "custom_tool_call":
 				name := strings.TrimSpace(it.Name)
@@ -259,19 +260,26 @@ func responsesContentParts(raw json.RawMessage) (string, []chatImage) {
 		return s, nil
 	}
 	var blocks []struct {
-		Type      string          `json:"type"`
-		Text      string          `json:"text"`
-		ImageURL  json.RawMessage `json:"image_url"`
-		URL       string          `json:"url"`
-		MediaType string          `json:"media_type"`
-		Filename  string          `json:"filename"`
-		FileID    string          `json:"file_id"`
+		Type      string            `json:"type"`
+		Text      string            `json:"text"`
+		ImageURL  json.RawMessage   `json:"image_url"`
+		URL       string            `json:"url"`
+		FileURL   string            `json:"file_url"`
+		MediaType string            `json:"media_type"`
+		Filename  string            `json:"filename"`
+		Title     string            `json:"title"`
+		FileID    string            `json:"file_id"`
+		FileData  string            `json:"file_data"`
+		Data      string            `json:"data"`
+		File      json.RawMessage   `json:"file"`
+		InputFile json.RawMessage   `json:"input_file"`
+		Source    *openAIPartSource `json:"source"`
 	}
 	if json.Unmarshal(trimmed, &blocks) == nil {
 		var parts []string
 		var images []chatImage
 		for _, b := range blocks {
-			switch b.Type {
+			switch strings.ToLower(strings.TrimSpace(b.Type)) {
 			case "input_text", "output_text", "text", "summary_text", "":
 				if b.Text != "" {
 					parts = append(parts, b.Text)
@@ -287,6 +295,7 @@ func responsesContentParts(raw json.RawMessage) (string, []chatImage) {
 							URL       string `json:"url"`
 							MediaType string `json:"media_type"`
 							Filename  string `json:"filename"`
+							FileID    string `json:"file_id"`
 						}
 						if json.Unmarshal(b.ImageURL, &obj) == nil {
 							img.URL = strings.TrimSpace(obj.URL)
@@ -296,20 +305,35 @@ func responsesContentParts(raw json.RawMessage) (string, []chatImage) {
 							if img.Filename == "" {
 								img.Filename = strings.TrimSpace(obj.Filename)
 							}
+							if img.URL == "" && strings.TrimSpace(obj.FileID) != "" {
+								img.URL = "file_id:" + strings.TrimSpace(obj.FileID)
+							}
 						}
 					}
 				}
 				if img.URL == "" {
-					img.URL = strings.TrimSpace(b.URL)
-				}
-				if img.URL == "" && strings.TrimSpace(b.FileID) != "" {
-					// OpenAI-hosted file_id references need a files download
-					// endpoint this bridge does not support; surface a clear
-					// validation error instead of silently dropping the image.
-					img.URL = "file_id:" + strings.TrimSpace(b.FileID)
+					img.URL = attachmentURLFromPart(b.URL, b.Data, b.FileData, b.FileID, img.MediaType)
 				}
 				if img.URL != "" {
 					images = append(images, img)
+				}
+			case "input_file", "file", "document":
+				f := partFileAttachment(openAIContentPart{
+					Type:      b.Type,
+					File:      b.File,
+					InputFile: b.InputFile,
+					URL:       b.URL,
+					FileURL:   b.FileURL,
+					MediaType: b.MediaType,
+					Data:      b.Data,
+					Filename:  b.Filename,
+					Title:     b.Title,
+					FileID:    b.FileID,
+					FileData:  b.FileData,
+					Source:    b.Source,
+				})
+				if f.URL != "" {
+					images = append(images, f)
 				}
 			}
 		}
@@ -426,6 +450,7 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 	r, cancel := s.bindChatContext(r, res)
 	defer cancel()
 	if creq.Stream {
+		creq.wantStreamUsage = true
 		var sink *responsesSink
 		s.runStreamChat(w, r, creq, model, key, func(st *sseStream) chatStreamSink {
 			sink = newResponsesSink(st, model)

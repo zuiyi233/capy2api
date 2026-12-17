@@ -68,6 +68,10 @@ type chatRequest struct {
 	// streamingResponse is set by runStreamChat so the final usage backfill does
 	// not block the SSE terminal frame; the async cache collector handles it.
 	streamingResponse bool
+	// wantStreamUsage asks for a bounded synchronous usage backfill before the
+	// terminal streaming frame (OpenAI include_usage, Anthropic message_delta,
+	// Responses response.completed).
+	wantStreamUsage bool
 }
 
 // streamOptions are the subset of OpenAI stream_options we understand.
@@ -113,10 +117,11 @@ type chatMessage struct {
 	Name       string            `json:"name,omitempty"`
 	ToolCallID string            `json:"tool_call_id,omitempty"`
 	ToolCalls  []messageToolCall `json:"tool_calls,omitempty"`
-	// Images are attachment references parsed by protocol adapters. They are
-	// never JSON-decoded from OpenAI-style raw content, which is handled by
-	// parseOpenAIImageParts when the message is processed.
+	// Images and Files are attachment references parsed by protocol adapters.
+	// Raw OpenAI-style content parts are parsed by parseOpenAIContentParts when
+	// the message is processed.
 	Images []chatImage `json:"-"`
+	Files  []chatImage `json:"-"`
 }
 
 // textContent flattens an OpenAI message content (string or parts array).
@@ -279,16 +284,8 @@ func transcriptBlock(m chatMessage) (kind, text string) {
 		return "history", strings.TrimSpace(b.String())
 	}
 	if body == "" {
-		imgs := m.Images
-		if len(imgs) == 0 && m.Role == "user" {
-			imgs = parseOpenAIImageParts(m.Content)
-		}
-		if len(imgs) > 0 {
-			if len(imgs) == 1 {
-				body = "[attached image]"
-			} else {
-				body = fmt.Sprintf("[attached %d images]", len(imgs))
-			}
+		if atts := messageAttachments(m); len(atts) > 0 {
+			body = attachmentSummary(atts)
 		}
 	}
 	if body == "" {
@@ -601,11 +598,18 @@ func headerValueCI(r *http.Request, name string) string {
 }
 
 func sessionKeyScope(r *http.Request) string {
-	name := "default"
-	if id := identityFrom(r.Context()); id != nil && strings.TrimSpace(id.name) != "" {
-		name = strings.TrimSpace(id.name)
+	scope := "default"
+	if id := identityFrom(r.Context()); id != nil {
+		if strings.TrimSpace(id.scope) != "" {
+			return id.scope
+		}
+		if strings.TrimSpace(id.name) != "" {
+			// Defensive fallback for identities constructed outside authenticate
+			// (tests); real named keys always carry a secret-derived scope.
+			scope = strings.TrimSpace(id.name)
+		}
 	}
-	return name
+	return scope
 }
 
 // clientFingerprint identifies the calling client program and wire protocol.
@@ -745,6 +749,16 @@ func (s *Server) finishSessionResolutionWithFootprint(req *chatRequest, sel sess
 		InstrSig:  instrSig,
 		SystemSig: systemSig,
 	}
+}
+
+// cacheAffinityKeyFor fingerprints the cacheable prefix of a new conversation:
+// model + system/developer prompt + tool-bridge/plain directive. Two chats with
+// the same prefix are routed toward the account that recently warmed it.
+func cacheAffinityKeyFor(model string, res *sessionResolution) string {
+	if res == nil {
+		return ""
+	}
+	return digestParts("affinity", strings.TrimSpace(model), res.SystemSig, res.InstrSig)
 }
 
 func autoBaseKey(scope string, req *chatRequest) string {
@@ -1110,6 +1124,10 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 	early.onDivergence = func(string) { s.streamDivergences.Add(1) }
 	emit = early.emitAuthoritative
 	res := sessionFrom(ctx)
+	affinityKey := ""
+	if s.cfg.Pool.CacheAffinity && req != nil {
+		affinityKey = cacheAffinityKeyFor(model, res)
+	}
 	instrSig, systemSig := "", ""
 	if res != nil {
 		instrSig, systemSig = res.InstrSig, res.SystemSig
@@ -1221,7 +1239,7 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 			u := req.usage.Usage
 			knownUsage = &u
 		}
-		s.collectTurnCache(acc, jwt, org, jamID, key, reqID, collectFresh, collectBefore, collectGapMs, start, knownUsage)
+		s.collectTurnCache(acc, jwt, org, jamID, key, reqID, collectFresh, collectBefore, collectGapMs, start, knownUsage, affinityKey)
 	}()
 	sess := s.sess.get(key)
 	rotateReason := s.sess.consumeRotate(key)
@@ -1425,9 +1443,15 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 				// events; the next warm turn re-anchors before sending.
 				s.sess.markCursorResync(key)
 			}
-			if req != nil && req.usage.empty() && !req.streamingResponse {
-				if u := s.fetchTurnUsage(ctx, jwt, org, jamID, collectBefore, start); u != nil {
-					req.usage.add(u)
+			if req != nil && req.usage.empty() {
+				if !req.streamingResponse {
+					if u := s.fetchTurnUsage(ctx, jwt, org, jamID, collectBefore, start); u != nil {
+						req.usage.add(u)
+					}
+				} else if req.wantStreamUsage {
+					if u := s.fetchTurnUsageBounded(ctx, streamingUsageWait, jwt, org, jamID, collectBefore, start); u != nil {
+						req.usage.add(u)
+					}
 				}
 			}
 			log.Printf("chat: jam=%s req=%s done via public SSE (cursor=%s sticky=%v setup=%s first_reason=%s first=%s total=%s rt_bytes=%d)",
@@ -2089,6 +2113,12 @@ func (s *Server) runWithRotation(ctx context.Context, key string, req *chatReque
 	)
 	wantModel := s.modelFilter(model)
 	res := sessionFrom(ctx)
+	affinityUID := ""
+	if s.cfg.Pool.CacheAffinity {
+		if affinityKey := cacheAffinityKeyFor(model, res); affinityKey != "" {
+			affinityUID = s.pool.CacheAffinityUID(affinityKey)
+		}
+	}
 	var (
 		replyMu    sync.Mutex
 		replyText  strings.Builder
@@ -2101,7 +2131,7 @@ func (s *Server) runWithRotation(ctx context.Context, key string, req *chatReque
 				preferUID = sess.uid
 			}
 		}
-		l, err := s.pool.AcquireModelPinned(ctx, tried, "", wantModel, preferUID, s.cfg.Pool.StickyWait.Std())
+		l, err := s.pool.AcquireModelPinnedAffinity(ctx, tried, "", wantModel, preferUID, affinityUID, s.cfg.Pool.StickyWait.Std())
 		if err != nil {
 			if lastErr != nil {
 				return turnOutcome{}, fmt.Errorf("%v (after %d account(s): %w)", lastErr, attempt, err)
@@ -2171,6 +2201,9 @@ func (s *Server) runWithRotation(ctx context.Context, key string, req *chatReque
 			if err == nil && (gate.Pending() || gate.forced()) {
 				err = gate.Finish()
 			}
+			if errors.Is(err, errInvalidToolCall) {
+				s.invalidToolCalls.Add(1)
+			}
 			return textChunks, toolCalls, err
 		}
 
@@ -2190,6 +2223,7 @@ func (s *Server) runWithRotation(ctx context.Context, key string, req *chatReque
 			if err == nil && textChunks == 0 && toolCalls == 0 {
 				if policy.Mode == toolChoiceRequired || policy.Mode == toolChoiceNamed {
 					err = invalidTool("tool_choice requires a tool call, but the model returned no tool call")
+					s.invalidToolCalls.Add(1)
 				} else {
 					err = errEmptyTurn
 				}
@@ -2206,6 +2240,7 @@ func (s *Server) runWithRotation(ctx context.Context, key string, req *chatReque
 			err = err2
 			if err == nil && textChunks == 0 && toolCalls == 0 {
 				err = errInvalidToolCall
+				s.invalidToolCalls.Add(1)
 			}
 		}
 
@@ -2298,13 +2333,20 @@ func (s *Server) streamChat(w http.ResponseWriter, r *http.Request, req *chatReq
 }
 
 // startSSEHeartbeat writes an SSE comment when no data frame has been written
-// for interval. The returned stop function is idempotent and waits for the
-// ticker goroutine, so no writes happen after the handler returns.
-func startSSEHeartbeat(w http.ResponseWriter, flusher http.Flusher, mu *sync.Mutex, lastData *atomic.Int64, interval time.Duration) func() {
+// for interval. When a stream is supplied, heartbeat writes go through the
+// stream's write deadline/error path so a dead client cancels the turn too.
+// The returned stop function is idempotent and waits for the ticker goroutine,
+// so no writes happen after the handler returns.
+func startSSEHeartbeat(w http.ResponseWriter, flusher http.Flusher, mu *sync.Mutex, lastData *atomic.Int64, interval time.Duration, streams ...*sseStream) func() {
 	if interval <= 0 {
 		return func() {}
 	}
+	var st *sseStream
+	if len(streams) > 0 {
+		st = streams[0]
+	}
 	stop := make(chan struct{})
+	var once sync.Once
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
@@ -2320,6 +2362,14 @@ func startSSEHeartbeat(w http.ResponseWriter, flusher http.Flusher, mu *sync.Mut
 					continue
 				}
 				mu.Lock()
+				if st != nil {
+					st.writeFrameLocked([]byte(": keepalive\n\n"))
+					mu.Unlock()
+					if st.Err() != nil {
+						return
+					}
+					continue
+				}
 				clear := beginWriteDeadline(w, sseWriteTimeout)
 				_, err := w.Write([]byte(": keepalive\n\n"))
 				if err == nil && flusher != nil {
@@ -2335,7 +2385,7 @@ func startSSEHeartbeat(w http.ResponseWriter, flusher http.Flusher, mu *sync.Mut
 		}
 	}()
 	return func() {
-		close(stop)
+		once.Do(func() { close(stop) })
 		wg.Wait()
 	}
 }

@@ -111,6 +111,10 @@ type Config struct {
 		// SessionPersist writes the sticky-session table to
 		// <data_dir>/sessions.json so restarts do not discard warm jams.
 		SessionPersist bool `json:"session_persist"`
+		// CacheAffinity softly routes new conversations with the same model and
+		// system/tool directive toward the account that recently served a prompt
+		// cache hit for that prefix. It never blocks on that account.
+		CacheAffinity bool `json:"cache_affinity"`
 	} `json:"pool"`
 
 	Upstream struct {
@@ -354,6 +358,65 @@ func cloneAPIKeys(specs []APIKeySpec) []APIKeySpec {
 	return out
 }
 
+// ReservedAPIKeyName is the display name used by the legacy master api_key.
+// Named keys may not use it because logs and panels attribute requests by name.
+const ReservedAPIKeyName = "default"
+
+// ValidateAPIKeys normalizes and validates named downstream keys against the
+// legacy master key. Both config loading and the live panel use this single
+// definition so a config that cannot be saved cannot be loaded either.
+func ValidateAPIKeys(legacy string, specs []APIKeySpec) ([]APIKeySpec, error) {
+	if len(specs) == 0 {
+		return nil, nil
+	}
+	clean := make([]APIKeySpec, 0, len(specs))
+	names := make(map[string]bool, len(specs))
+	keys := make(map[string]bool, len(specs))
+	for i, sp := range specs {
+		sp.Name = strings.TrimSpace(sp.Name)
+		sp.Key = strings.TrimSpace(sp.Key)
+		if sp.Name == "" {
+			return nil, fmt.Errorf("api_keys[%d]: name is required", i)
+		}
+		if strings.EqualFold(sp.Name, ReservedAPIKeyName) {
+			return nil, fmt.Errorf("api_keys[%d] %q: name is reserved for the master key", i, sp.Name)
+		}
+		if sp.Key == "" {
+			return nil, fmt.Errorf("api_keys[%d] %q: key is required", i, sp.Name)
+		}
+		nameID := strings.ToLower(sp.Name)
+		if names[nameID] {
+			return nil, fmt.Errorf("api_keys[%d]: duplicate name %q", i, sp.Name)
+		}
+		if keys[sp.Key] {
+			return nil, fmt.Errorf("api_keys[%d] %q: duplicate key", i, sp.Name)
+		}
+		if legacy != "" && sp.Key == legacy {
+			return nil, fmt.Errorf("api_keys[%d] %q: key must not equal the master api_key", i, sp.Name)
+		}
+		if sp.RPM < 0 || sp.MaxConcurrent < 0 {
+			return nil, fmt.Errorf("api_keys[%d] %q: limits must be >= 0", i, sp.Name)
+		}
+		names[nameID] = true
+		keys[sp.Key] = true
+		models := make([]string, 0, len(sp.Models))
+		seenModels := make(map[string]bool, len(sp.Models))
+		for _, m := range sp.Models {
+			if m = strings.TrimSpace(m); m != "" && !seenModels[m] {
+				seenModels[m] = true
+				models = append(models, m)
+			}
+		}
+		if len(models) == 0 {
+			sp.Models = nil
+		} else {
+			sp.Models = models
+		}
+		clean = append(clean, sp)
+	}
+	return clean, nil
+}
+
 // Defaults returns a config populated with values confirmed against the real
 // Capy desktop client (v0.10.0).
 func Defaults() *Config {
@@ -387,6 +450,7 @@ func Defaults() *Config {
 	c.Pool.ForceDefaultSession = false
 	c.Pool.StickyWait = Duration(1500 * time.Millisecond)
 	c.Pool.SessionPersist = true
+	c.Pool.CacheAffinity = true
 	// Off by default: holding a device tunnel means answering a remote agent's
 	// machine RPCs from this host, which an operator should opt into knowingly.
 	c.DeviceTunnel.Enabled = false
@@ -465,6 +529,11 @@ func Load(path string) (*Config, bool, error) {
 		return nil, false, fmt.Errorf("parse %s: %w", path, err)
 	}
 	c.applyEnv()
+	if specs, err := ValidateAPIKeys(c.APIKey, c.APIKeys); err != nil {
+		return nil, false, fmt.Errorf("config %s: %w", path, err)
+	} else {
+		c.APIKeys = specs
+	}
 	return c, false, nil
 }
 
@@ -475,13 +544,14 @@ func Load(path string) (*Config, bool, error) {
 // temporary file, fsynced, chmodded 0600, ownership-matched to any existing
 // file when possible, and renamed into place.
 func (c *Config) Save(path string) error {
+	if c == nil {
+		return fmt.Errorf("config is nil")
+	}
 	if path == "" {
 		return fmt.Errorf("config path is empty")
 	}
-	if c != nil {
-		c.saveMu.Lock()
-		defer c.saveMu.Unlock()
-	}
+	c.saveMu.Lock()
+	defer c.saveMu.Unlock()
 	c.mu.RLock()
 	b, err := json.MarshalIndent(c, "", "  ")
 	c.mu.RUnlock()

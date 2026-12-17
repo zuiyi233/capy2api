@@ -1,12 +1,20 @@
 package realtime
 
 import (
+	"sync"
 	"testing"
 	"time"
 )
 
 func TestDispatchDropsSlowSubscriberWithoutBlocking(t *testing.T) {
 	h := NewHub("wss://example.invalid", nil)
+	var slowCallbacks int
+	var cbMu sync.Mutex
+	h.SetOnSlowDrop(func() {
+		cbMu.Lock()
+		slowCallbacks++
+		cbMu.Unlock()
+	})
 	// A one-slot queue plus no reader simulates a stalled consumer.
 	slow := &hubSub{id: 1, jam: "jam_slow", ch: make(chan Delta, 1), lost: make(chan struct{}), hub: h}
 	fast := &hubSub{id: 2, jam: "jam_slow", ch: make(chan Delta, 8), lost: make(chan struct{}), hub: h}
@@ -40,5 +48,11 @@ func TestDispatchDropsSlowSubscriberWithoutBlocking(t *testing.T) {
 	}
 	if _, ok := h.subs["jam_slow"][fast.id]; !ok {
 		t.Fatal("fast subscriber was dropped")
+	}
+	cbMu.Lock()
+	gotCallbacks := slowCallbacks
+	cbMu.Unlock()
+	if gotCallbacks != 1 {
+		t.Fatalf("slow-drop callback fired %d times, want 1", gotCallbacks)
 	}
 }

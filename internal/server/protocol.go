@@ -282,12 +282,14 @@ func beginWriteDeadline(w http.ResponseWriter, d time.Duration) func() {
 }
 
 type sseStream struct {
-	w        http.ResponseWriter
-	flusher  http.Flusher
-	mu       sync.Mutex
-	lastData atomic.Int64
-	writeErr error
-	reqID    string
+	w           http.ResponseWriter
+	flusher     http.Flusher
+	mu          sync.Mutex
+	lastData    atomic.Int64
+	writeErr    error
+	reqID       string
+	onWriteErr  func()
+	writeFailed atomic.Bool
 }
 
 func newSSEStream(w http.ResponseWriter) *sseStream {
@@ -365,6 +367,9 @@ func (e *sseStream) writeFrameLocked(b []byte) {
 	if err != nil {
 		e.writeErr = err
 		log.Printf("sse: write failed req=%s: %v", e.reqID, err)
+		if e.onWriteErr != nil && e.writeFailed.CompareAndSwap(false, true) {
+			e.onWriteErr()
+		}
 	}
 }
 
@@ -377,13 +382,21 @@ func (e *sseStream) Err() error {
 // runStreamChat drives one streaming turn and feeds the protocol sink. It owns
 // headers, heartbeat, reasoning-only fallback and in-stream error reporting.
 func (s *Server) runStreamChat(w http.ResponseWriter, r *http.Request, req *chatRequest, model, key string, newSink func(*sseStream) chatStreamSink) {
+	streamCtx, cancelStream := context.WithCancel(r.Context())
+	defer cancelStream()
 	if req != nil {
 		req.streamingResponse = true
+		// OpenAI callers opt in with stream_options.include_usage; protocol
+		// adapters that always report usage set this flag before calling here.
+		if req.StreamOptions != nil && req.StreamOptions.IncludeUsage {
+			req.wantStreamUsage = true
+		}
 	}
 	st := newSSEStream(w)
 	st.reqID = reqIDFromCtx(r.Context())
+	st.onWriteErr = cancelStream
 	st.begin()
-	stopHB := startSSEHeartbeat(w, st.flusher, &st.mu, &st.lastData, s.cfg.Server.HeartbeatInterval.Std())
+	stopHB := startSSEHeartbeat(w, st.flusher, &st.mu, &st.lastData, s.cfg.Server.HeartbeatInterval.Std(), st)
 	defer stopHB()
 	sink := newSink(st)
 
@@ -394,7 +407,7 @@ func (s *Server) runStreamChat(w http.ResponseWriter, r *http.Request, req *chat
 	var reasoningBuf strings.Builder
 	emitted := 0
 	toolCalls := 0
-	_, exErr := s.runWithRotation(r.Context(), key, req, model, turnHandlers{
+	_, exErr := s.runWithRotation(streamCtx, key, req, model, turnHandlers{
 		text: func(text string) error {
 			if err := st.Err(); err != nil {
 				return err
@@ -403,7 +416,10 @@ func (s *Server) runStreamChat(w http.ResponseWriter, r *http.Request, req *chat
 			if tr := traceFrom(r.Context()); tr != nil {
 				tr.markFirstContent()
 			}
-			return sink.Content(text)
+			if err := sink.Content(text); err != nil {
+				return err
+			}
+			return st.Err()
 		},
 		reasoning: func(text string) error {
 			if err := st.Err(); err != nil {
@@ -413,7 +429,10 @@ func (s *Server) runStreamChat(w http.ResponseWriter, r *http.Request, req *chat
 				tr.markFirstReasoning()
 			}
 			reasoningBuf.WriteString(text)
-			return sink.Reasoning(text)
+			if err := sink.Reasoning(text); err != nil {
+				return err
+			}
+			return st.Err()
 		},
 		tools: func(calls []openAIToolCall) error {
 			if err := st.Err(); err != nil {
@@ -423,7 +442,10 @@ func (s *Server) runStreamChat(w http.ResponseWriter, r *http.Request, req *chat
 				tr.markFirstContent()
 			}
 			toolCalls += len(calls)
-			return sink.ToolCalls(calls)
+			if err := sink.ToolCalls(calls); err != nil {
+				return err
+			}
+			return st.Err()
 		},
 	})
 	if emitted == 0 && toolCalls == 0 &&

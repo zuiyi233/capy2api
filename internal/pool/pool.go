@@ -592,6 +592,23 @@ type Pool struct {
 	// wakeCh is closed and replaced whenever a slot frees or pool state
 	// changes. Sticky-affinity waiters select on it for immediate wake-up.
 	wakeCh chan struct{}
+
+	// Prefix-level cache affinity: model + system/tool directive fingerprint ->
+	// account that recently observed a fresh-turn prompt cache hit for it.
+	// Bounded map with TTL; protected by p.mu.
+	affinity             map[string]affinityRecord
+	cacheAffinityHits    atomic.Uint64
+	cacheAffinityLookups atomic.Uint64
+}
+
+const (
+	cacheAffinityTTL        = 6 * time.Hour
+	cacheAffinityMaxEntries = 2048
+)
+
+type affinityRecord struct {
+	uid       string
+	expiresAt time.Time
 }
 
 type waiter struct {
@@ -666,6 +683,7 @@ func New(cfg *config.Config) *Pool {
 		entries:  map[string]*Entry{},
 		rrCursor: map[string]int{},
 		device:   map[string]bool{},
+		affinity: map[string]affinityRecord{},
 		wakeCh:   make(chan struct{}),
 	}
 }
@@ -864,6 +882,9 @@ type PoolStats struct {
 	StickyWaitTimeouts  uint64  `json:"sticky_wait_timeouts"`
 	StickyWaitFallbacks uint64  `json:"sticky_wait_fallbacks"`
 	StickyWaitAvgMs     float64 `json:"sticky_wait_avg_ms"`
+
+	CacheAffinityHits    uint64 `json:"cache_affinity_hits"`
+	CacheAffinityLookups uint64 `json:"cache_affinity_lookups"`
 }
 
 // Stats returns queue counters.
@@ -872,16 +893,18 @@ func (p *Pool) Stats() PoolStats {
 	depth := len(p.waiters)
 	p.mu.Unlock()
 	out := PoolStats{
-		QueueDepth:          depth,
-		QueueMax:            p.cfg.Pool.QueueMax,
-		QueueEnqueued:       p.queueEnqueued.Load(),
-		QueueTimeouts:       p.queueTimeouts.Load(),
-		QueueFull:           p.queueFull.Load(),
-		QueueWakeups:        p.queueWakeups.Load(),
-		QueueWaitCount:      p.queueWaitCount.Load(),
-		StickyWaitCount:     p.stickyWaitCount.Load(),
-		StickyWaitTimeouts:  p.stickyWaitTimeouts.Load(),
-		StickyWaitFallbacks: p.stickyWaitFallbacks.Load(),
+		QueueDepth:           depth,
+		QueueMax:             p.cfg.Pool.QueueMax,
+		QueueEnqueued:        p.queueEnqueued.Load(),
+		QueueTimeouts:        p.queueTimeouts.Load(),
+		QueueFull:            p.queueFull.Load(),
+		QueueWakeups:         p.queueWakeups.Load(),
+		QueueWaitCount:       p.queueWaitCount.Load(),
+		StickyWaitCount:      p.stickyWaitCount.Load(),
+		StickyWaitTimeouts:   p.stickyWaitTimeouts.Load(),
+		StickyWaitFallbacks:  p.stickyWaitFallbacks.Load(),
+		CacheAffinityHits:    p.cacheAffinityHits.Load(),
+		CacheAffinityLookups: p.cacheAffinityLookups.Load(),
 	}
 	if n := out.QueueWaitCount; n > 0 {
 		out.QueueWaitAvgMs = float64(p.queueWaitNanos.Load()) / float64(n) / float64(time.Millisecond)
@@ -1064,14 +1087,67 @@ func (p *Pool) AcquireModel(ctx context.Context, tried []string, wantOrg, wantMo
 	return p.AcquireModelPreferred(ctx, tried, wantOrg, wantModel, "")
 }
 
+// RecordCacheAffinity remembers that uid recently observed a prompt cache hit
+// for prefixKey (model + system/tool directive fingerprint).
+func (p *Pool) RecordCacheAffinity(prefixKey, uid string) {
+	if p == nil || prefixKey == "" || uid == "" {
+		return
+	}
+	now := time.Now()
+	p.mu.Lock()
+	if len(p.affinity) >= cacheAffinityMaxEntries {
+		for k, rec := range p.affinity {
+			if !now.Before(rec.expiresAt) {
+				delete(p.affinity, k)
+			}
+		}
+		// Still full: evict one arbitrary expired/old entry deterministically.
+		if len(p.affinity) >= cacheAffinityMaxEntries {
+			delete(p.affinity, prefixKey)
+		}
+	}
+	p.affinity[prefixKey] = affinityRecord{uid: uid, expiresAt: now.Add(cacheAffinityTTL)}
+	p.mu.Unlock()
+}
+
+// CacheAffinityUID returns the remembered account for prefixKey, or "".
+func (p *Pool) CacheAffinityUID(prefixKey string) string {
+	if p == nil || prefixKey == "" {
+		return ""
+	}
+	now := time.Now()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	rec, ok := p.affinity[prefixKey]
+	if !ok {
+		return ""
+	}
+	if !now.Before(rec.expiresAt) {
+		delete(p.affinity, prefixKey)
+		return ""
+	}
+	return rec.uid
+}
+
 // AcquireModelPreferred behaves like AcquireModel but prefers preferUID when
 // it is a live candidate. A chat session bound to one account keeps its jam
 // (and therefore its warm thread startup) instead of rolling onto another
 // account; other accounts are still used as a fallback when preferUID is
 // unavailable, excluded, or full.
 func (p *Pool) AcquireModelPreferred(ctx context.Context, tried []string, wantOrg, wantModel, preferUID string) (*Lease, error) {
+	return p.acquireModelPreferred(ctx, tried, wantOrg, wantModel, preferUID, "")
+}
+
+func (p *Pool) acquireModelPreferred(ctx context.Context, tried []string, wantOrg, wantModel, preferUID, affinityUID string) (*Lease, error) {
+	return p.acquireModelPreferredCore(ctx, tried, wantOrg, wantModel, preferUID, affinityUID, true)
+}
+
+func (p *Pool) acquireModelPreferredCore(ctx context.Context, tried []string, wantOrg, wantModel, preferUID, affinityUID string, countLookup bool) (*Lease, error) {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if affinityUID != "" && countLookup {
+		p.cacheAffinityLookups.Add(1)
 	}
 	var (
 		w        *waiter
@@ -1089,7 +1165,7 @@ func (p *Pool) AcquireModelPreferred(ctx context.Context, tried []string, wantOr
 		p.mu.Lock()
 		switch {
 		case w != nil && len(p.waiters) > 0 && p.waiters[0] == w:
-			lease, st := p.tryAcquireLocked(tried, wantOrg, wantModel, preferUID)
+			lease, st := p.tryAcquireLocked(tried, wantOrg, wantModel, preferUID, affinityUID)
 			if st == pickOK {
 				p.removeWaiterLocked(w)
 				p.recordWait(queuedAt)
@@ -1108,7 +1184,7 @@ func (p *Pool) AcquireModelPreferred(ctx context.Context, tried []string, wantOr
 		case w != nil:
 			// Not at the head yet; wait for our turn.
 		case len(p.waiters) == 0:
-			lease, st := p.tryAcquireLocked(tried, wantOrg, wantModel, preferUID)
+			lease, st := p.tryAcquireLocked(tried, wantOrg, wantModel, preferUID, affinityUID)
 			if st == pickOK {
 				p.mu.Unlock()
 				return lease, nil
@@ -1200,11 +1276,21 @@ func (p *Pool) preferredStateLocked(uid string, tried []string, wantOrg, wantMod
 // after wait, or when the account is disabled/unhealthy/unsupported/excluded,
 // it falls back to the normal AcquireModelPreferred selection.
 func (p *Pool) AcquireModelPinned(ctx context.Context, tried []string, wantOrg, wantModel, preferUID string, wait time.Duration) (*Lease, error) {
+	return p.AcquireModelPinnedAffinity(ctx, tried, wantOrg, wantModel, preferUID, "", wait)
+}
+
+// AcquireModelPinnedAffinity is AcquireModelPinned with a soft prefix-cache
+// affinity hint. affinityUID is only preferred among normally selectable live
+// accounts; when full or unavailable it falls back without waiting.
+func (p *Pool) AcquireModelPinnedAffinity(ctx context.Context, tried []string, wantOrg, wantModel, preferUID, affinityUID string, wait time.Duration) (*Lease, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if affinityUID != "" {
+		p.cacheAffinityLookups.Add(1)
+	}
 	if preferUID == "" || wait <= 0 {
-		return p.AcquireModelPreferred(ctx, tried, wantOrg, wantModel, preferUID)
+		return p.acquireModelPreferredCore(ctx, tried, wantOrg, wantModel, preferUID, affinityUID, false)
 	}
 	start := time.Now()
 	deadline := start.Add(wait)
@@ -1223,7 +1309,7 @@ func (p *Pool) AcquireModelPinned(ctx context.Context, tried []string, wantOrg, 
 		if st == preferredUnavailable {
 			p.mu.Unlock()
 			p.stickyWaitNanos.Add(time.Since(start).Nanoseconds())
-			return p.AcquireModelPreferred(ctx, tried, wantOrg, wantModel, preferUID)
+			return p.acquireModelPreferredCore(ctx, tried, wantOrg, wantModel, preferUID, affinityUID, false)
 		}
 		// preferredFull: wait for a release notification or a short recheck.
 		wake := p.wakeCh
@@ -1252,7 +1338,7 @@ func (p *Pool) AcquireModelPinned(ctx context.Context, tried []string, wantOrg, 
 	if timedOut {
 		p.stickyWaitTimeouts.Add(1)
 	}
-	lease, err := p.AcquireModelPreferred(ctx, tried, wantOrg, wantModel, preferUID)
+	lease, err := p.acquireModelPreferred(ctx, tried, wantOrg, wantModel, preferUID, affinityUID)
 	if err == nil && lease != nil && lease.Acc != nil && lease.Acc.UID != preferUID {
 		p.stickyWaitFallbacks.Add(1)
 	}
@@ -1340,7 +1426,7 @@ func (p *Pool) wakeHead() {
 }
 
 // tryAcquireLocked makes the selection decision. Caller holds p.mu.
-func (p *Pool) tryAcquireLocked(tried []string, wantOrg, wantModel, preferUID string) (*Lease, pickStatus) {
+func (p *Pool) tryAcquireLocked(tried []string, wantOrg, wantModel, preferUID, affinityUID string) (*Lease, pickStatus) {
 	var skip map[string]bool
 	if len(tried) > 0 {
 		skip = make(map[string]bool, len(tried))
@@ -1387,10 +1473,20 @@ func (p *Pool) tryAcquireLocked(tried []string, wantOrg, wantModel, preferUID st
 	}
 
 	var picked *Entry
+	viaAffinity := false
 	if preferUID != "" {
 		for _, s := range live {
 			if s.e.Acc.UID == preferUID {
 				picked = s.e
+				break
+			}
+		}
+	}
+	if picked == nil && affinityUID != "" {
+		for _, s := range live {
+			if s.e.Acc.UID == affinityUID {
+				picked = s.e
+				viaAffinity = true
 				break
 			}
 		}
@@ -1407,6 +1503,9 @@ func (p *Pool) tryAcquireLocked(tried []string, wantOrg, wantModel, preferUID st
 	}
 	if picked == nil {
 		return nil, pickNoCandidate
+	}
+	if viaAffinity {
+		p.cacheAffinityHits.Add(1)
 	}
 
 	lease := p.leaseEntryLocked(picked, now)
@@ -1434,7 +1533,9 @@ func (p *Pool) release(l *Lease) {
 func (p *Pool) pickWeightedLocked(live []*scored) *Entry {
 	// weight = (1 + idleHours capped) * success * speed * loadFactor * cacheFactor.
 	// loadFactor spreads new sessions away from accounts near their concurrency
-	// cap; cacheFactor prefers accounts whose fresh jams actually hit prompt cache.
+	// cap; cacheFactor (coldPenaltyLocked) prefers accounts whose fresh jams
+	// actually hit prompt cache. Prefix-specific affinity is applied earlier in
+	// tryAcquireLocked via RecordCacheAffinity/CacheAffinityUID.
 	weights := make([]float64, len(live))
 	total := 0.0
 	now := time.Now()

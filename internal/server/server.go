@@ -44,6 +44,12 @@ type Server struct {
 	streamDivergences  atomic.Uint64
 	streamSingleBlocks atomic.Uint64
 
+	// Realtime diagnostics. Slow drops are counted process-wide via a hub
+	// callback so the counter never decreases when a hub is recreated.
+	realtimeSlowDrops    atomic.Uint64
+	realtimeResubscribes atomic.Uint64
+	invalidToolCalls     atomic.Uint64
+
 	// Model refresh single-flight state.
 	refreshMu  sync.Mutex
 	refreshing bool

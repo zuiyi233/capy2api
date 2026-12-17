@@ -72,14 +72,15 @@ func (h *responseExpiryHeap) Pop() any {
 // cleanup and capacity eviction are O(log n) rather than the previous O(n)
 // full-map scans on every Put.
 type responseStore struct {
-	mu    sync.Mutex
-	ttl   time.Duration
-	max   int
-	seq   uint64
-	items map[string]*responseItem
-	order *list.List
-	exp   responseExpiryHeap
-	now   func() time.Time
+	mu     sync.Mutex
+	saveMu sync.Mutex
+	ttl    time.Duration
+	max    int
+	seq    uint64
+	items  map[string]*responseItem
+	order  *list.List
+	exp    responseExpiryHeap
+	now    func() time.Time
 
 	persistPath string
 	dirty       bool
@@ -132,6 +133,25 @@ func (s *responseStore) pruneExpiredLocked(now time.Time) {
 			s.removeItemLocked(it)
 		}
 	}
+	s.compactExpiryLocked()
+}
+
+// compactExpiryLocked bounds the expiry heap: updates push a fresh entry and
+// leave the old one behind, so without periodic rebuilds a hot response id
+// could grow the heap without bound.
+func (s *responseStore) compactExpiryLocked() {
+	if s.exp.Len() <= 2*len(s.items)+64 {
+		return
+	}
+	rebuilt := make(responseExpiryHeap, 0, len(s.items))
+	for key, it := range s.items {
+		if it == nil {
+			continue
+		}
+		rebuilt = append(rebuilt, responseExpiryEntry{key: key, seq: it.rec.seq, expiresAt: it.rec.expiresAt})
+	}
+	heap.Init(&rebuilt)
+	s.exp = rebuilt
 }
 
 func (s *responseStore) evictOldestLocked() {
@@ -179,6 +199,7 @@ func (s *responseStore) Put(scope, id, sessionKey string) {
 	}
 	s.dirty = true
 	s.gen++
+	s.compactExpiryLocked()
 }
 
 func (s *responseStore) Get(scope, id string) (string, bool) {
@@ -220,44 +241,121 @@ type persistedResponseTable struct {
 	Entries []persistedResponseEntry `json:"entries"`
 }
 
+// readResponseSnapshot parses path, falling back to path+".bak" when the
+// primary snapshot is missing or corrupt.
+func readResponseSnapshot(path string) (entries []persistedResponseEntry, fromBackup bool, err error) {
+	load := func(p string) ([]persistedResponseEntry, error) {
+		b, rerr := os.ReadFile(p)
+		if rerr != nil {
+			return nil, rerr
+		}
+		var tbl persistedResponseTable
+		if jerr := json.Unmarshal(b, &tbl); jerr != nil {
+			return nil, fmt.Errorf("parse: %w", jerr)
+		}
+		return tbl.Entries, nil
+	}
+	raw, primaryErr := load(path)
+	if primaryErr == nil {
+		return raw, false, nil
+	}
+	if bak, bakErr := load(path + ".bak"); bakErr == nil {
+		log.Printf("responses: primary %s unusable (%v); recovered from %s.bak", path, primaryErr, path)
+		return bak, true, nil
+	}
+	return nil, false, primaryErr
+}
+
+func filterLiveEntries(entries []persistedResponseEntry, now time.Time) []persistedResponseEntry {
+	out := make([]persistedResponseEntry, 0, len(entries))
+	for _, e := range entries {
+		if e.ID == "" || e.SessionKey == "" || !now.Before(e.ExpiresAt) {
+			continue
+		}
+		out = append(out, e)
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].Seq != out[j].Seq {
+			return out[i].Seq < out[j].Seq
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out
+}
+
 // SetPersistPath attaches a file path for response mappings and loads any
-// existing snapshot. Missing/corrupt snapshots are non-fatal.
+// existing snapshot. Missing/corrupt snapshots are non-fatal. Loading merges
+// with entries already in memory (for example concurrent Put calls) instead of
+// overwriting them.
 func (s *responseStore) SetPersistPath(path string) {
 	if path == "" {
 		return
 	}
+	s.saveMu.Lock()
+	defer s.saveMu.Unlock()
 	s.mu.Lock()
 	s.persistPath = path
 	s.mu.Unlock()
-	if err := s.LoadFromFile(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-		log.Printf("responses: load %s: %v", path, err)
+	raw, fromBackup, err := readResponseSnapshot(path)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			log.Printf("responses: load %s: %v", path, err)
+		}
+		return
+	}
+	now := s.now()
+	entries := filterLiveEntries(raw, now)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pruneExpiredLocked(now)
+	for _, e := range entries {
+		mapKey := responseStoreKey(e.Scope, e.ID)
+		if _, exists := s.items[mapKey]; exists {
+			// An in-memory Put won the race; keep the newer mapping.
+			continue
+		}
+		if s.max > 0 && len(s.items) >= s.max {
+			s.evictOldestLocked()
+		}
+		if e.Seq > s.seq {
+			s.seq = e.Seq
+		}
+		seq := e.Seq
+		if seq == 0 {
+			s.seq++
+			seq = s.seq
+		}
+		it := &responseItem{
+			key: mapKey,
+			rec: responseRecord{
+				scope:      e.Scope,
+				sessionKey: e.SessionKey,
+				seq:        seq,
+				createdAt:  e.CreatedAt,
+				expiresAt:  e.ExpiresAt,
+			},
+		}
+		it.elem = s.order.PushBack(it)
+		s.items[mapKey] = it
+		heap.Push(&s.exp, responseExpiryEntry{key: mapKey, seq: seq, expiresAt: e.ExpiresAt})
+	}
+	s.compactExpiryLocked()
+	if fromBackup {
+		s.dirty = true
+		s.gen++
 	}
 }
 
 // LoadFromFile restores unexpired response mappings and rebuilds indexes.
 func (s *responseStore) LoadFromFile(path string) error {
-	b, err := os.ReadFile(path)
+	s.saveMu.Lock()
+	defer s.saveMu.Unlock()
+	raw, fromBackup, err := readResponseSnapshot(path)
 	if err != nil {
 		return err
 	}
-	var tbl persistedResponseTable
-	if err := json.Unmarshal(b, &tbl); err != nil {
-		return fmt.Errorf("parse: %w", err)
-	}
 	now := s.now()
-	entries := make([]persistedResponseEntry, 0, len(tbl.Entries))
-	for _, e := range tbl.Entries {
-		if e.ID == "" || e.SessionKey == "" || !now.Before(e.ExpiresAt) {
-			continue
-		}
-		entries = append(entries, e)
-	}
-	sort.SliceStable(entries, func(i, j int) bool {
-		if entries[i].Seq != entries[j].Seq {
-			return entries[i].Seq < entries[j].Seq
-		}
-		return entries[i].ID < entries[j].ID
-	})
+	entries := filterLiveEntries(raw, now)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.items = map[string]*responseItem{}
@@ -295,15 +393,81 @@ func (s *responseStore) LoadFromFile(path string) error {
 		s.items[mapKey] = it
 		heap.Push(&s.exp, responseExpiryEntry{key: mapKey, seq: seq, expiresAt: e.ExpiresAt})
 	}
-	s.dirty = false
+	s.compactExpiryLocked()
+	s.dirty = fromBackup
+	if fromBackup {
+		s.gen++
+	}
 	return nil
 }
 
-// SaveToFile atomically writes a snapshot of unexpired mappings.
+// writeSyncedTemp creates a uniquely named sibling temp file with private
+// permissions, writes data, fsyncs it, and returns its path.
+func writeSyncedTemp(dir, pattern string, data []byte) (string, error) {
+	f, err := os.CreateTemp(dir, pattern)
+	if err != nil {
+		return "", err
+	}
+	name := f.Name()
+	cleanup := func() {
+		_ = f.Close()
+		_ = os.Remove(name)
+	}
+	if err := f.Chmod(0o600); err != nil {
+		cleanup()
+		return "", err
+	}
+	if _, err := f.Write(data); err != nil {
+		cleanup()
+		return "", err
+	}
+	if err := f.Sync(); err != nil {
+		cleanup()
+		return "", err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(name)
+		return "", err
+	}
+	return name, nil
+}
+
+func syncDirBestEffort(dir string) {
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
+}
+
+// backupResponseSnapshot copies the current snapshot to path+".bak" using a
+// unique temp file. Failure is best effort and never aborts the main save.
+func backupResponseSnapshot(path string) {
+	old, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	dir := filepath.Dir(path)
+	tmp, err := writeSyncedTemp(dir, ".responses-bak-*.tmp", old)
+	if err != nil {
+		log.Printf("responses: backup temp %s: %v", path, err)
+		return
+	}
+	if err := os.Rename(tmp, path+".bak"); err != nil {
+		_ = os.Remove(tmp)
+		log.Printf("responses: backup %s: %v", path, err)
+		return
+	}
+	syncDirBestEffort(dir)
+}
+
+// SaveToFile atomically writes a snapshot of unexpired mappings: unique temp
+// file, 0600, fsync, previous snapshot copied to .bak, rename, directory sync.
 func (s *responseStore) SaveToFile(path string) error {
 	if path == "" {
 		return nil
 	}
+	s.saveMu.Lock()
+	defer s.saveMu.Unlock()
 	now := s.now()
 	s.mu.Lock()
 	s.pruneExpiredLocked(now)
@@ -336,19 +500,23 @@ func (s *responseStore) SaveToFile(path string) error {
 		s.setSaveError(err)
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		s.setSaveError(err)
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+	tmp, err := writeSyncedTemp(dir, ".responses-*.tmp", b)
+	if err != nil {
 		s.setSaveError(err)
 		return err
 	}
+	backupResponseSnapshot(path)
 	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
 		s.setSaveError(err)
 		return err
 	}
+	syncDirBestEffort(dir)
 	s.mu.Lock()
 	if s.gen == gen {
 		s.dirty = false

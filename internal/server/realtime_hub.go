@@ -27,6 +27,7 @@ func (s *Server) realtimeHub(acc *store.Account) *realtime.Hub {
 	h := realtime.NewHub(s.cfg.Realtime.URL, func(ctx context.Context) (string, error) {
 		return s.auth.SessionJWT(ctx, acc.UID, acc.SessionID, acc.ClientJWT)
 	})
+	h.SetOnSlowDrop(func() { s.realtimeSlowDrops.Add(1) })
 	s.rtHubs[acc.UID] = h
 	return h
 }
