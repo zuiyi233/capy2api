@@ -44,12 +44,17 @@ func newResponseStore(ttl time.Duration, max int) *responseStore {
 	}
 }
 
+func responseStoreKey(scope, id string) string {
+	return scope + "\x00" + id
+}
+
 func (s *responseStore) Put(scope, id, sessionKey string) {
 	id = strings.TrimSpace(id)
 	sessionKey = strings.TrimSpace(sessionKey)
 	if id == "" || sessionKey == "" {
 		return
 	}
+	mapKey := responseStoreKey(scope, id)
 	now := s.now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -58,7 +63,7 @@ func (s *responseStore) Put(scope, id, sessionKey string) {
 			delete(s.items, k)
 		}
 	}
-	if _, exists := s.items[id]; !exists && len(s.items) >= s.max {
+	if _, exists := s.items[mapKey]; !exists && len(s.items) >= s.max {
 		var oldestKey string
 		var oldest time.Time
 		for k, rec := range s.items {
@@ -70,7 +75,7 @@ func (s *responseStore) Put(scope, id, sessionKey string) {
 			delete(s.items, oldestKey)
 		}
 	}
-	s.items[id] = responseRecord{
+	s.items[mapKey] = responseRecord{
 		scope:      scope,
 		sessionKey: sessionKey,
 		createdAt:  now,
@@ -83,14 +88,15 @@ func (s *responseStore) Get(scope, id string) (string, bool) {
 	if id == "" {
 		return "", false
 	}
+	mapKey := responseStoreKey(scope, id)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	rec, ok := s.items[id]
+	rec, ok := s.items[mapKey]
 	if !ok {
 		return "", false
 	}
 	if !s.now().Before(rec.expiresAt) {
-		delete(s.items, id)
+		delete(s.items, mapKey)
 		return "", false
 	}
 	if rec.scope != scope {

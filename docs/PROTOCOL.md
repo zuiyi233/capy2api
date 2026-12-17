@@ -741,7 +741,7 @@ Capy agent 的内置工具与 OpenAI 客户端 `tools` 不是同一体系，因�
 7. 稳健性增强（2026-12-17）：`tool_calls` / `function_call` 形状与 `capy_tool_call*` 一样被识别和缓冲；
    输出前后夹杂解释文字或代码围栏时，`extractToolEnvelopeObject` 扫描平衡 JSON 对象恢复调用；
    标准 OpenAI `tool_calls`（嵌套 `function`）与 `function_call` 形状直接兼容；纠正提示会附带
-   截断到 600 字符的参数字段 schema，帮助模型一次改对（e2e 已用 `get_weather(city=北京)` 回归通过）。
+   截断到 600 字符的参数字段 schema，帮助模型一次改对（162 e2e 已用 `get_weather(city=北京)` 回归通过）。
 
 ### 11.3 暖对话、会话区分与首字口径
 
@@ -753,13 +753,25 @@ Capy agent 的内置工具与 OpenAI 客户端 `tools` 不是同一体系，因�
   3. 旧兼容：`pool.default_session` **仅在 `pool.force_default_session=true` 时生效**；
   4. 自动会话：按最早一条非空 user 消息生成 anchor；OpenAI `user` 只作为命名空间与 anchor 组合，
      不再单独当会话键（避免同一用户的所有新对话被折叠）。
-- 显式 key 均按 API key 名隔离（`k:<keyName>|sid:<source>=<value>`）；同 key 请求串行锁。
+- 会话命名空间：`k:<API key 名>|c:<clientFingerprint>|...`。`clientFingerprint` 由请求路径、`Originator`、
+  `User-Agent` 生成：DSH 与 Codex 等不同客户端即使用同一 API key、同一 `Session-ID` 头值，也会落到不同
+  命名空间；同一客户端各轮请求指纹稳定，不影响暖会话命中。
+- 显式 key 形式 `k:<namespace>|sid:<source>=<value>`；同一 API key 下的请求串行锁也按最终 key 生效。
 - 自动会话用**消息血缘**区分“同一对话续轮”与“开头相同的新对话”：
-  - 会话完成一轮时记录 `lastReplySig`（最终文本或 tool_calls 的规范化摘要）和 `userCount`；
-  - 下一轮请求携带上一轮 assistant 消息时，摘要匹配才复用原 jam（tool result 轮也走同一规则）；
-  - 新对话只有一条 user 消息时：完全相同的首轮请求在 10s 内视为重试；超过窗口或旧会话已有多轮 user
-    消息则分配新 slot，创建新 jam；
+  - 会话完成一轮时记录 `lastReplySig`（最终文本或 tool_calls 的规范化摘要）、`historySig`（经规范化
+    转换的请求历史 + 本轮 assistant 回复的完整摘要）和 `userCount`；
+  - 下一轮请求携带上一轮 assistant 消息时：优先选择 `historySig` 精确匹配的 slot；若所有候选都不精确
+    匹配但只有唯一候选（客户端做了上下文压缩/工具结果裁剪），继续复用该 slot 保持暖对话；若存在多个
+    候选且无精确匹配，则拒绝猜测、分配新 slot，防止相同开场白和相同简短回复的两个对话串 jam；
+  - 没有任何 assistant 历史的请求一律新开 slot（不再有 10s 相同首轮重试复用窗口）；同一开场白的新对话
+    不再合并，客户端重试同样会得到新 jam（语义正确优先）；
   - 新 jam 用首条用户消息生成短标题（≤60 字），可在 Capy 页面区分。
+- SSE 游标保护：公开 SSE 若在 committed `transcript` 处提前停止（未见 `done`），会给会话打
+  `needsCursorResync`；下一暖轮发送前先用 `latestEventID` 把游标重锚到 jam 最新事件并清除标记，
+  避免上一轮尾部事件/旧 transcript 被当成新回答下发；重锚失败则回退新建 jam。该标记随
+  `sessions.json` 持久化。`earlyStream` 对负切片偏移做保护，不再 panic。
+- Responses `previous_response_id` 存储改用 `scope + "\x00" + id` 复合键，同 response id 在不同
+  API key scope 下互不覆盖。
 - 暖对话每轮只发送**新增输入**（最新 user 消息或 trailing tool results），不再重复发送 system/developer
   prompt、directive 与历史；`instrSig` 变化（plain-text ↔ tools 桥接模式切换）时才新建 jam。
   新 jam 的 `max_prompt_chars` 默认 120000，截断时**固定保留 system/directive**，优先裁掉最早的对话历史。
@@ -769,7 +781,7 @@ Capy agent 的内置工具与 OpenAI 客户端 `tools` 不是同一体系，因�
   `capy2api_ttft_p50_ms`、`capy2api_ttft_p95_ms` 按首个模型增量（reasoning/content/tool_calls）统计；
   `ttfb_ms` 保留为 HTTP 首字节。
 - `upstream.reasoning_mode`（env `CAPY2API_REASONING_MODE`）可传 `none|instant|minimal|low|medium|high|xhigh|max|persistent`；
-  为空则用模型默认。实测 `low` 比默认最快且工具调用正常。
+  为空则用模型默认。162 实测 `low` 比默认最快且工具调用正常（见 `OPTIMIZATION_BACKLOG.md`）。
 - 剩余首字延迟的主要来源是 Capy 云端 `turn-start` 固定约 1.5s + 模型 prefill/思考；
   网关自身在暖轮次只发增量文本、setup 约 0.5–0.9s，无法把最终答案首字压到本地 App 的 1s 级。
 
@@ -814,11 +826,11 @@ Capy agent 的内置工具与 OpenAI 客户端 `tools` 不是同一体系，因�
   - `message_user` 的 `state` 为 `final` 或 `needs_you` 都视为终态并成为权威通道，按已发前缀对账，
     只补未见后缀；终态 `message_user` 之后的迟到 text 块被忽略，避免重复；
   - `progress` 与非 `message_user` 工具调用仍被忽略。
-  实测：fresh 请求 41 个 `content` 分片、正文首字 5.17s / 总耗时 7.44s（此前公开 SSE 只在收尾给整段）；
+  162 实测：fresh 请求 41 个 `content` 分片、正文首字 5.17s / 总耗时 7.44s（此前公开 SSE 只在收尾给整段）；
   warm 请求 reasoning 10 个分片（首字 2.47s）、正文首字 3.03s / 总耗时 3.37s。
 - **首帧指标修正**：realtime 仅在 `reasoning-delta` 非空或 tracker 产生答案增量时 `markFirstFrame`；
   public SSE 仅在 Accumulator 产生非空 delta 时标记；polling 仅在出现 `assistant` 事件时标记。此前的
-  `first_frame` 会把 `turn-start` / `status` 当首帧（约 0.8s），掩盖真实正文延迟；修正后实测
+  `first_frame` 会把 `turn-start` / `status` 当首帧（约 0.8s），掩盖真实正文延迟；修正后 162 实测
   `first_frame` 与真实首个 reasoning/content 增量一致。
 - **公开 SSE 心跳不续命看门狗**：`streamViaPublic` 对 `event: heartbeat` 帧不调用 `guard.Touch()`；
   `: keepalive` 注释本就被 `ReadSSE` 忽略。只有真实事件/内容才延后 `first_token_timeout`。
@@ -883,9 +895,9 @@ Capy agent 的内置工具与 OpenAI 客户端 `tools` 不是同一体系，因�
 - **模型清单兼容**：`/v1/models` 每个条目补 `modalities: {"input":["text"]}` 与
   `supports_reasoning: true`（已有字段不覆盖）；新增 `GET /v1/models/{model...}`，支持含 `/` 的模型 id
   （如 `particle/particle-1`），隐藏或未知模型返回 404 `model_not_found`。
-- **实测**：真实模型 e2e 覆盖 Anthropic
+- **162 验证**：见 `docs/OPTIMIZATION_BACKLOG.md` 末尾「协议兼容层」章节（162 真模型 e2e 覆盖 Anthropic
   非流式/流式/工具调用/工具结果续轮、Responses 非流式/流式/工具调用/工具结果续轮、OpenAI Chat 流式与
-  工具回归、模型能力字段/单模型查询、count_tokens 与未鉴权错误信封。
+  工具回归、模型能力字段/单模型查询、count_tokens 与未鉴权错误信封）。
 
 ### 11.7 多模态图片输入（2026-12-17 续，三协议已实测）
 
@@ -900,7 +912,7 @@ Capy agent 的内置工具与 OpenAI 客户端 `tools` 不是同一体系，因�
   `{fileId,name,mediaType,sizeBytes}` 全字段，只给 `fileId/name` 会 400；上传成功后已补齐。
 - **会话语义**：图片摘要纳入 `promptKey` / `requestDigest`，避免同文不同图碰撞；纯图片轮次的
   `transcriptBlock` 记为 `[attached image]` / `[attached N images]`。
-- **实测**：64×64 纯红 PNG data URI 经 OpenAI Chat（200，`Red`）、Anthropic（200，`Pink.`）、
+- **162 实测**：64×64 纯红 PNG data URI 经 OpenAI Chat（200，`Red`）、Anthropic（200，`Pink.`）、
   Responses（200，`Red.`）均能带图回答；畸形 base64 立即 400。模型元数据 `/v1/models` 仍可能标
   `modalities.input=["text"]`，实际图片能力在 Capy agent 层生效。
 - **未支持**：非图片文件（PDF/音频/视频）、Responses/Chat 的 `file_id` 引用、内网 URL。
@@ -918,7 +930,8 @@ Capy agent 的内置工具与 OpenAI 客户端 `tools` 不是同一体系，因�
   返回 400 `invalid_request`，不会静默丢上下文。仅内存保存，重启/build 切换后失效。
 - **协议级回归**：`internal/server/next_round_test.go` 覆盖响应映射 TTL/容量/跨 key 隔离、续聊会话
   解析优先级、未知 `previous_response_id` 的 400、app API usage 解析与过滤、`usage_fetch_timeout=0`、
-  Anthropic 中途失败不发 `message_stop`/`message_delta`、Anthropic 收尾 usage；`stream_reliability_test.go`
-  覆盖 public SSE 中途断流不成功、双路前缀合并、partial 失败不 complete。
+  Anthropic 中途失败不发 `message_stop`/`message_delta`、Anthropic 收尾 usage；朋友 PR 的
+  `stream_reliability_test.go` 覆盖 public SSE 中途断流不成功、双路前缀合并、partial 失败不 complete。
 - **CI**：新增 `.github/workflows/ci.yml`（push main / pull_request / manual），执行 gofmt 检查、
-  `go vet ./...`、`go test ./...`、核心包 `-race`、`go build ./cmd/server`。
+  `go vet ./...`、`go test ./...`、核心包 `-race`、`go build ./cmd/server`；与上游 `privacy-scan.yml`
+  并存。

@@ -17,43 +17,47 @@ const sessionPersistInterval = 5 * time.Second
 // persistedChatSession is the JSON wire shape for chatSession. Its fields are
 // exported because the live struct keeps them private.
 type persistedChatSession struct {
-	JamID         string `json:"jam_id"`
-	OrgID         string `json:"org_id"`
-	UID           string `json:"uid"`
-	LastEventID   string `json:"last_event_id,omitempty"`
-	BaseKey       string `json:"base_key,omitempty"`
-	Model         string `json:"model,omitempty"`
-	InstrSig      string `json:"instr_sig,omitempty"`
-	SystemSig     string `json:"system_sig,omitempty"`
-	UserCount     int    `json:"user_count,omitempty"`
-	LastReqSig    string `json:"last_req_sig,omitempty"`
-	LastReplySig  string `json:"last_reply_sig,omitempty"`
-	Completed     bool   `json:"completed,omitempty"`
-	ContextUsed   int    `json:"context_used,omitempty"`
-	ContextBudget int    `json:"context_budget,omitempty"`
-	NeedsRotate   bool   `json:"needs_rotate,omitempty"`
-	RotateReason  string `json:"rotate_reason,omitempty"`
+	JamID             string `json:"jam_id"`
+	OrgID             string `json:"org_id"`
+	UID               string `json:"uid"`
+	LastEventID       string `json:"last_event_id,omitempty"`
+	BaseKey           string `json:"base_key,omitempty"`
+	Model             string `json:"model,omitempty"`
+	InstrSig          string `json:"instr_sig,omitempty"`
+	SystemSig         string `json:"system_sig,omitempty"`
+	UserCount         int    `json:"user_count,omitempty"`
+	LastReqSig        string `json:"last_req_sig,omitempty"`
+	LastReplySig      string `json:"last_reply_sig,omitempty"`
+	HistorySig        string `json:"history_sig,omitempty"`
+	Completed         bool   `json:"completed,omitempty"`
+	NeedsCursorResync bool   `json:"needs_cursor_resync,omitempty"`
+	ContextUsed       int    `json:"context_used,omitempty"`
+	ContextBudget     int    `json:"context_budget,omitempty"`
+	NeedsRotate       bool   `json:"needs_rotate,omitempty"`
+	RotateReason      string `json:"rotate_reason,omitempty"`
 }
 
 // MarshalJSON encodes the private session fields explicitly.
 func (s chatSession) MarshalJSON() ([]byte, error) {
 	return json.Marshal(persistedChatSession{
-		JamID:         s.jamID,
-		OrgID:         s.orgID,
-		UID:           s.uid,
-		LastEventID:   s.lastEventID,
-		BaseKey:       s.baseKey,
-		Model:         s.model,
-		InstrSig:      s.instrSig,
-		SystemSig:     s.systemSig,
-		UserCount:     s.userCount,
-		LastReqSig:    s.lastReqSig,
-		LastReplySig:  s.lastReplySig,
-		Completed:     s.completed,
-		ContextUsed:   s.contextUsed,
-		ContextBudget: s.contextBudget,
-		NeedsRotate:   s.needsRotate,
-		RotateReason:  s.rotateReason,
+		JamID:             s.jamID,
+		OrgID:             s.orgID,
+		UID:               s.uid,
+		LastEventID:       s.lastEventID,
+		BaseKey:           s.baseKey,
+		Model:             s.model,
+		InstrSig:          s.instrSig,
+		SystemSig:         s.systemSig,
+		UserCount:         s.userCount,
+		LastReqSig:        s.lastReqSig,
+		LastReplySig:      s.lastReplySig,
+		HistorySig:        s.historySig,
+		Completed:         s.completed,
+		NeedsCursorResync: s.needsCursorResync,
+		ContextUsed:       s.contextUsed,
+		ContextBudget:     s.contextBudget,
+		NeedsRotate:       s.needsRotate,
+		RotateReason:      s.rotateReason,
 	})
 }
 
@@ -74,7 +78,9 @@ func (s *chatSession) UnmarshalJSON(b []byte) error {
 	s.userCount = p.UserCount
 	s.lastReqSig = p.LastReqSig
 	s.lastReplySig = p.LastReplySig
+	s.historySig = p.HistorySig
 	s.completed = p.Completed
+	s.needsCursorResync = p.NeedsCursorResync
 	s.contextUsed = p.ContextUsed
 	s.contextBudget = p.ContextBudget
 	s.needsRotate = p.NeedsRotate

@@ -67,7 +67,13 @@ func (e *earlyStream) appendLocked(source, chunk string) {
 		return
 	}
 	delivered := e.clientText.String()
-	n := min(len(chunk), len(delivered)-*offset)
+	avail := len(delivered) - *offset
+	if avail < 0 {
+		*stopped = true
+		log.Printf("chat: %s stream offset %d beyond delivered %d", source, *offset, len(delivered))
+		return
+	}
+	n := min(len(chunk), avail)
 	if chunk[:n] != delivered[*offset:*offset+n] {
 		*stopped = true
 		log.Printf("chat: %s stream diverged at offset %d", source, *offset)

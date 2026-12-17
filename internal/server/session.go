@@ -11,11 +11,7 @@ const (
 	defaultSessionTTL    = 30 * time.Minute
 	defaultSessionMax    = 2000
 	sessionSweepInterval = 5 * time.Minute
-	// autoRetryWindow is how long an identical single-turn request is treated
-	// as a retry rather than a new conversation that happens to start with the
-	// same prompt. After this window a repeated first turn opens a fresh jam.
-	autoRetryWindow = 10 * time.Second
-	maxAutoSlots    = 32
+	maxAutoSlots         = 32
 )
 
 // chatSession binds a chat key to a Capy jam for stickiness.
@@ -35,7 +31,14 @@ type chatSession struct {
 	userCount    int    // number of user messages in the last completed turn
 	lastReqSig   string // digest of the last request messages
 	lastReplySig string // digest of what the gateway returned as assistant message
-	completed    bool   // true after at least one successful turn (distinguishes retry vs new chat)
+	historySig   string // digest of the full history through the last assistant turn
+	completed    bool   // true after at least one successful turn
+
+	// needsCursorResync marks a jam whose last stream stopped at a committed
+	// transcript before the stream itself ended. The next warm turn refreshes
+	// its SSE cursor from the thread's latest event before posting, so trailing
+	// events from the previous turn cannot replay as the new answer.
+	needsCursorResync bool
 
 	// Latest context accounting observed asynchronously from Capy's app API.
 	contextUsed   int
@@ -54,6 +57,7 @@ type autoFingerprint struct {
 	UserCount        int
 	HasAssistant     bool
 	LastAssistantSig string
+	HistorySig       string
 	Model            string
 	SystemSig        string
 	InstrSig         string
@@ -199,9 +203,12 @@ func (ss *sessionStore) put(key string, s *chatSession) {
 }
 
 // resolveAuto returns the storage key for an automatic (content-anchored)
-// conversation. It reuses the slot whose last assistant response the client
-// sent back, or an identical single-turn request inside the retry window.
-// Otherwise it allocates a fresh slot so a new chat always gets its own jam.
+// conversation. It prefers the slot whose complete history matches the
+// assistant message the client sent back; a lone candidate stays warm across
+// client-side compaction/pruning, while multiple ambiguous candidates start a
+// fresh slot so two chats never share one jam. A request without assistant
+// history always opens a new chat: identical first turns are indistinguishable
+// from two clients starting separate chats, and merging them leaked context.
 func (ss *sessionStore) resolveAuto(base string, fp autoFingerprint) string {
 	if base == "" {
 		return ""
@@ -230,17 +237,36 @@ func (ss *sessionStore) resolveAuto(base string, fp autoFingerprint) string {
 
 	bestKey := ""
 	var bestUsed time.Time
+	type autoCandidate struct {
+		key   string
+		used  time.Time
+		exact bool
+	}
+	candidates := make([]autoCandidate, 0, 2)
 	for _, k := range ss.autoIndex[base] {
 		e := ss.m[k]
-		if e == nil || e.sess == nil {
+		if e == nil || e.sess == nil || !autoEntryMatches(e, fp) {
 			continue
 		}
-		if !autoEntryMatches(e, fp, now) {
-			continue
+		candidates = append(candidates, autoCandidate{
+			key:   k,
+			used:  e.lastUsed,
+			exact: e.sess.historySig != "" && fp.HistorySig != "" && e.sess.historySig == fp.HistorySig,
+		})
+	}
+	// Prefer the slot whose complete history matches; that disambiguates two
+	// threads sharing an opening prompt and even an identical last reply.
+	for _, c := range candidates {
+		if c.exact && (bestKey == "" || c.used.After(bestUsed)) {
+			bestKey, bestUsed = c.key, c.used
 		}
-		if bestKey == "" || e.lastUsed.After(bestUsed) {
-			bestKey, bestUsed = k, e.lastUsed
-		}
+	}
+	if bestKey == "" && len(candidates) == 1 {
+		// A lone candidate usually means the client compacted or pruned older
+		// history while staying in the same conversation. Keep that jam warm.
+		// With two or more candidates and no exact history match, guessing would
+		// risk attaching this request to the wrong conversation, so start fresh.
+		bestKey = candidates[0].key
 	}
 	if bestKey != "" {
 		return bestKey
@@ -251,40 +277,25 @@ func (ss *sessionStore) resolveAuto(base string, fp autoFingerprint) string {
 	return fmt.Sprintf("%s~%x-%x", base, now.UnixNano(), ss.slotSeq)
 }
 
-func autoEntryMatches(e *sessEntry, fp autoFingerprint, now time.Time) bool {
+func autoEntryMatches(e *sessEntry, fp autoFingerprint) bool {
 	s := e.sess
-	if s == nil || s.jamID == "" {
+	if s == nil || s.jamID == "" || !fp.HasAssistant {
 		return false
 	}
-	if fp.HasAssistant {
-		// A continuing conversation (including a tool-result turn) sends back
-		// the assistant message the gateway produced. Matching that digest is
-		// what separates two threads that share the same opening prompt.
-		if s.lastReplySig == "" || fp.LastAssistantSig != s.lastReplySig || fp.UserCount < s.userCount {
-			return false
-		}
-		return fp.Model == "" || s.model == "" || fp.Model == s.model
-	}
-	// No assistant message yet: this is either the first turn of a new chat or
-	// a retry of an identical first turn. Reuse only an identical request that
-	// was just seen; otherwise start a new thread.
-	if fp.Model != "" && s.model != "" && fp.Model != s.model {
+	// A continuing conversation (including a tool-result turn) sends back the
+	// assistant message the gateway produced. The last reply digest narrows
+	// candidates; resolveAuto then prefers an exact full-history match and
+	// refuses to guess when several slots remain ambiguous.
+	if s.lastReplySig == "" || fp.LastAssistantSig != s.lastReplySig || fp.UserCount < s.userCount {
 		return false
 	}
-	if fp.SystemSig != "" && s.systemSig != "" && fp.SystemSig != s.systemSig {
-		return false
-	}
-	if fp.InstrSig != "" && s.instrSig != "" && fp.InstrSig != s.instrSig {
-		return false
-	}
-	return s.userCount == fp.UserCount &&
-		s.lastReqSig == fp.RequestSig &&
-		now.Sub(e.lastUsed) <= autoRetryWindow
+	return fp.Model == "" || s.model == "" || fp.Model == s.model
 }
 
 // markTurn records the completed turn's lineage so the next request can be
-// matched to this slot. It also renews the sliding TTL.
-func (ss *sessionStore) markTurn(key string, fp autoFingerprint, replySig, instrSig, systemSig string) {
+// matched to this slot. historySig is the digest of the request messages plus
+// the assistant reply just emitted. It also renews the sliding TTL.
+func (ss *sessionStore) markTurn(key string, fp autoFingerprint, replySig, historySig, instrSig, systemSig string) {
 	if key == "" {
 		return
 	}
@@ -297,6 +308,7 @@ func (ss *sessionStore) markTurn(key string, fp autoFingerprint, replySig, instr
 	e.sess.userCount = fp.UserCount
 	e.sess.lastReqSig = fp.RequestSig
 	e.sess.lastReplySig = replySig
+	e.sess.historySig = historySig
 	e.sess.instrSig = instrSig
 	e.sess.systemSig = systemSig
 	e.sess.completed = true
@@ -305,6 +317,34 @@ func (ss *sessionStore) markTurn(key string, fp autoFingerprint, replySig, instr
 	e.lastTurn = now
 	e.expiresAt = now.Add(ss.ttl)
 	ss.dirty = true
+}
+
+// markCursorResync flags a session whose SSE cursor may have trailing events
+// from the turn that just finished.
+func (ss *sessionStore) markCursorResync(key string) {
+	if key == "" {
+		return
+	}
+	ss.mu.Lock()
+	if e, ok := ss.m[key]; ok && e.sess != nil && !e.sess.needsCursorResync {
+		e.sess.needsCursorResync = true
+		ss.dirty = true
+	}
+	ss.mu.Unlock()
+}
+
+// clearCursorResync clears the resync flag after the cursor was anchored to
+// the thread's latest event.
+func (ss *sessionStore) clearCursorResync(key string) {
+	if key == "" {
+		return
+	}
+	ss.mu.Lock()
+	if e, ok := ss.m[key]; ok && e.sess != nil && e.sess.needsCursorResync {
+		e.sess.needsCursorResync = false
+		ss.dirty = true
+	}
+	ss.mu.Unlock()
 }
 
 // updateCursor records the consumed event cursor and marks the table dirty so

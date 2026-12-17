@@ -71,7 +71,7 @@ func TestSessionRebindThenMarkTurn(t *testing.T) {
 	if got := ss.get("k"); got == nil || got.lastEventID != "c1" {
 		t.Fatalf("rebind/updateCursor lost session: %+v", got)
 	}
-	ss.markTurn("k", autoFingerprint{UserCount: 1, RequestSig: "r"}, "reply", "i", "s")
+	ss.markTurn("k", autoFingerprint{UserCount: 1, RequestSig: "r"}, "reply", "hist", "i", "s")
 	got := ss.get("k")
 	if got == nil || !got.completed {
 		t.Fatalf("markTurn did not update bound session: %+v", got)

@@ -22,7 +22,7 @@ func TestPartialStreamNeverSucceeds(t *testing.T) {
 		cfg.API.Base = srv.URL
 		s := New(cfg, nil, nil, nil)
 		var text string
-		_, err := s.streamViaPublic(context.Background(), "test", "jam_test", "", time.Second, func(x string) error { text += x; return nil })
+		_, _, err := s.streamViaPublic(context.Background(), "test", "jam_test", "", time.Second, func(x string) error { text += x; return nil })
 		srv.Close()
 		if err == nil || text != "partial" {
 			t.Errorf("term=%q: got %q, err=%v", term, text, err)

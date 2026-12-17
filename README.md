@@ -50,6 +50,10 @@ OpenAI 客户端 ──► capy2api ──► api.capy.ai ──► Capy agent�
 > 对话区分：自动按“最早一条 user 消息 + 客户端回传的 assistant 消息血缘”识别会话，新开对话会创建
 > 新的 Capy jam（带首条消息标题），同一对话后续轮次只发新增 user/tool 输入、不再重复发送 system prompt；
 > 也支持 `X-Capy-Session` / `X-Session-ID` / `conversation_id` / `prompt_cache_key` 等显式会话键。
+> 会话命名空间包含客户端指纹（请求路径 + `Originator` + `User-Agent`）与 API key 名：DSH 和 Codex 等
+> 多个工具共用一个 API key、甚至发出相同 `Session-ID` 时也不会共享同一个 jam；自动会话优先按完整历史
+> 摘要消歧，多个候选无法精确匹配时新开 jam，避免“问 A 回 B 的上一句”。公开 SSE 在 transcript 早停后
+> 下一轮会先把游标重锚到最新事件，上一轮尾部事件不会重放成新回答。
 > 旧的 `pool.default_session` 已改为仅在 `force_default_session=true` 时生效，避免把不同对话合并。
 >
 > 工具策略与错误分级：`tool_choice`（`auto` / `none` / `required` / 指定函数）与 `parallel_tool_calls=false`
@@ -76,7 +80,7 @@ OpenAI 客户端 ──► capy2api ──► api.capy.ai ──► Capy agent�
 > 速度与缓存（2026-12-17 续）：每个账号懒创建并复用一个常驻 realtime WebSocket Hub
 > （`realtime.persistent` 默认开启，多 jam 订阅复用同一连接）；sticky 会话快照落盘到
 > `<data_dir>/sessions.json`（`pool.session_persist` 默认开启），重启后按 lineage 恢复暖对话；
-> `upstream.prewarm_jams`（默认 0）在后台为账号/模型保留已完成初始化回合的空白 jam，
+> `upstream.prewarm_jams`（默认 0，162 设为 1）在后台为账号/模型保留已完成初始化回合的空白 jam，
 > fresh 请求优先消费；`/status.cache` 与 `/metrics` 暴露命中率、input/cache_read、上下文用量与空闲分桶，
 > 面板请求表新增缓存/上下文列。`server.cache_metrics`、`server.compact_warn_tokens`、
 > `server.compact_rotate_tokens`、`upstream.system_change_action`（默认 `rebuild`）、

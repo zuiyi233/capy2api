@@ -38,7 +38,7 @@ func TestStreamViaPublicHeartbeatDoesNotDefeatStallWatchdog(t *testing.T) {
 	cfg.API.Base = srv.URL
 	s := New(cfg, nil, nil, nil)
 	start := time.Now()
-	_, err := s.streamViaPublic(context.Background(), "capy_test", "jam_heartbeat", "", 90*time.Millisecond, func(string) error {
+	_, _, err := s.streamViaPublic(context.Background(), "capy_test", "jam_heartbeat", "", 90*time.Millisecond, func(string) error {
 		return nil
 	})
 	if err == nil {
@@ -66,7 +66,7 @@ func TestStreamViaPublicIgnoresCommentKeepalive(t *testing.T) {
 	cfg.API.Base = srv.URL
 	s := New(cfg, nil, nil, nil)
 	var got string
-	_, err := s.streamViaPublic(context.Background(), "capy_test", "jam_comment", "", 2*time.Second, func(text string) error {
+	_, _, err := s.streamViaPublic(context.Background(), "capy_test", "jam_comment", "", 2*time.Second, func(text string) error {
 		got += text
 		return nil
 	})

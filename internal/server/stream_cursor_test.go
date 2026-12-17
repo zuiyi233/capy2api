@@ -31,12 +31,15 @@ func TestStreamViaPublicHonorsCursorAndStopsOnCommittedAnswer(t *testing.T) {
 	cfg.API.Base = srv.URL
 	s := New(cfg, nil, nil, nil)
 	var out strings.Builder
-	last, err := s.streamViaPublic(context.Background(), "capy_test", "jam_1", "01AAA", 5*time.Second, func(text string) error {
+	last, stoppedAtTranscript, err := s.streamViaPublic(context.Background(), "capy_test", "jam_1", "01AAA", 5*time.Second, func(text string) error {
 		out.WriteString(text)
 		return nil
 	})
 	if err != nil {
 		t.Fatalf("streamViaPublic: %v", err)
+	}
+	if !stoppedAtTranscript {
+		t.Fatal("stream ending on a committed assistant transcript must report stoppedAtTranscript=true")
 	}
 	if got := out.String(); got != "NEW" {
 		t.Fatalf("emitted %q, want NEW (old transcript must be skipped, live+committed must not duplicate)", got)

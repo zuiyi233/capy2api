@@ -284,7 +284,7 @@ func TestSessionResolutionPrecedence(t *testing.T) {
 		t.Fatalf("default_session without force took effect: %+v", got)
 	}
 	s.cfg.Pool.ForceDefaultSession = true
-	if got := s.resolveSession(r2, &chatRequest{Messages: base}).Selection; got.Source != "default" || got.Key != "k:default|sid:default=agent-main" {
+	if got := s.resolveSession(r2, &chatRequest{Messages: base}).Selection; got.Source != "default" || !strings.HasPrefix(got.Key, "k:default|") || !strings.HasSuffix(got.Key, "|sid:default=agent-main") {
 		t.Fatalf("forced default selection = %+v", got)
 	}
 	s.cfg.Pool.ForceDefaultSession = false

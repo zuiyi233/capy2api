@@ -604,6 +604,32 @@ func sessionKeyScope(r *http.Request) string {
 	return name
 }
 
+// clientFingerprint identifies the calling client program and wire protocol.
+// DSH and Codex both send session-id headers (Dash and Underscore variants are
+// normalized to the same header name by HTTP servers), and both can target the
+// same gateway API key. Scoping only by header value lets a fixed/reused id,
+// or an auto-detected conversation whose opening prompt and first reply match,
+// attach one tool to the other tool's Capy jam. User-Agent, Originator and the
+// request path are stable for a client across turns of one conversation while
+// separating different tools at the same gateway.
+func clientFingerprint(r *http.Request) string {
+	if r == nil {
+		return digestParts("client", "", "", "")
+	}
+	ua := strings.ToLower(strings.TrimSpace(headerValueCI(r, "User-Agent")))
+	origin := strings.ToLower(strings.TrimSpace(headerValueCI(r, "Originator")))
+	path := strings.ToLower(strings.TrimSpace(r.URL.Path))
+	return digestParts("client", path, origin, ua)
+}
+
+// sessionNamespace builds the per-API-key scope used for every sticky session
+// key. It includes the calling client fingerprint so two clients sharing one
+// API key can never collide on the same explicit session id or automatic
+// conversation slot.
+func sessionNamespace(r *http.Request) string {
+	return sessionKeyScope(r) + "|c:" + clientFingerprint(r)
+}
+
 func normalizeSessionHint(v string) string {
 	v = strings.TrimSpace(v)
 	if len(v) > 200 {
@@ -620,10 +646,11 @@ func normalizeSessionHint(v string) string {
 //  3. legacy pool.default_session, ONLY when pool.force_default_session=true;
 //  4. automatic conversation detection from message lineage.
 //
-// Every key is scoped by API-key name, so two keys can never share a jam even
-// when both send the same session header.
+// Every key is scoped by API-key name and client fingerprint, so different
+// clients — or different keys — can never share a jam even when both send the
+// same session header.
 func (s *Server) resolveSession(r *http.Request, req *chatRequest) *sessionResolution {
-	scope := sessionKeyScope(r)
+	namespace := sessionNamespace(r)
 	if key := strings.TrimSpace(req.continuationKey); key != "" {
 		return s.finishSessionResolution(r, req, sessionSelection{
 			Key:    key,
@@ -634,7 +661,7 @@ func (s *Server) resolveSession(r *http.Request, req *chatRequest) *sessionResol
 		if v := headerValueCI(r, h.name); v != "" {
 			v = normalizeSessionHint(v)
 			sel := sessionSelection{
-				Key:    "k:" + scope + "|sid:" + h.source + "=" + v,
+				Key:    "k:" + namespace + "|sid:" + h.source + "=" + v,
 				Source: h.source,
 			}
 			return s.finishSessionResolution(r, req, sel)
@@ -648,7 +675,7 @@ func (s *Server) resolveSession(r *http.Request, req *chatRequest) *sessionResol
 		if v := strings.TrimSpace(f.value); v != "" {
 			v = normalizeSessionHint(v)
 			sel := sessionSelection{
-				Key:    "k:" + scope + "|sid:body." + f.field + "=" + v,
+				Key:    "k:" + namespace + "|sid:body." + f.field + "=" + v,
 				Source: "body:" + f.field,
 			}
 			return s.finishSessionResolution(r, req, sel)
@@ -657,7 +684,7 @@ func (s *Server) resolveSession(r *http.Request, req *chatRequest) *sessionResol
 	if s.cfg.Pool.ForceDefaultSession {
 		if def := strings.TrimSpace(s.cfg.Pool.DefaultSession); def != "" {
 			sel := sessionSelection{
-				Key:    "k:" + scope + "|sid:default=" + def,
+				Key:    "k:" + namespace + "|sid:default=" + def,
 				Source: "default",
 			}
 			return s.finishSessionResolution(r, req, sel)
@@ -669,7 +696,7 @@ func (s *Server) resolveSession(r *http.Request, req *chatRequest) *sessionResol
 	fp.Model = strings.TrimSpace(req.Model)
 	fp.SystemSig = systemSig
 	fp.InstrSig = instrSig
-	base := autoBaseKey(scope, req)
+	base := autoBaseKey(namespace, req)
 	key := s.sess.resolveAuto(base, fp)
 	sel := sessionSelection{
 		Key:     key,
@@ -826,9 +853,38 @@ func footprintFor(msgs []chatMessage) autoFingerprint {
 		}
 		fp.HasAssistant = true
 		fp.LastAssistantSig = assistantMessageDigest(m)
+		// Fingerprint the entire history through the last assistant turn, not
+		// just that one reply. Two conversations with the same opening prompt
+		// frequently receive the same terse first reply (e.g. an identical
+		// tool call), and matching only the last reply would merge them.
+		fp.HistorySig = requestDigest(msgs[:i+1])
 		break
 	}
 	return fp
+}
+
+// nextHistorySig predicts the history fingerprint of the client's next turn:
+// the current request messages followed by the assistant message this gateway
+// just returned. It must use the same canonical conversion as footprintFor so
+// a continuing conversation matches its own slot while a different transcript
+// with an identical last reply does not.
+func nextHistorySig(msgs []chatMessage, replyText string, calls []openAIToolCall) string {
+	reply := chatMessage{Role: "assistant", Content: jsonString(replyText)}
+	if len(calls) > 0 {
+		reply.ToolCalls = make([]messageToolCall, 0, len(calls))
+		for _, c := range calls {
+			var tc messageToolCall
+			tc.ID = c.ID
+			tc.Type = "function"
+			tc.Function.Name = c.Function.Name
+			tc.Function.Arguments = c.Function.Arguments
+			reply.ToolCalls = append(reply.ToolCalls, tc)
+		}
+	}
+	extended := make([]chatMessage, 0, len(msgs)+1)
+	extended = append(extended, msgs...)
+	extended = append(extended, reply)
+	return requestDigest(extended)
 }
 
 func replyDigest(text string, calls []openAIToolCall) string {
@@ -1112,6 +1168,23 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 	if sess != nil && sess.jamID != "" && sysChanged && sysAction == "rebuild" && sess.uid == acc.UID {
 		log.Printf("chat: jam rebuild reason=system_changed session=%s", key)
 	}
+	if canStick && sess.needsCursorResync {
+		// The previous turn stopped at a committed transcript before the stream
+		// itself ended, so late events from that turn may still sit after our
+		// saved cursor. Re-anchor to the jam's current latest event before
+		// posting the next message; otherwise those old transcripts replay as
+		// the new answer. If we cannot re-anchor, start a fresh jam instead.
+		latest := s.latestEventID(ctx, jwt, org, sess.jamID)
+		if latest == "" {
+			log.Printf("chat: jam rebuild reason=cursor_resync_unavailable session=%s", key)
+			canStick = false
+		} else {
+			sess.lastEventID = latest
+			sess.needsCursorResync = false
+			s.sess.updateCursor(key, latest)
+			s.sess.clearCursorResync(key)
+		}
+	}
 	limit := s.cfg.Upstream.MaxPromptChars
 	if limit <= 0 {
 		limit = maxPromptChars
@@ -1255,10 +1328,16 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 	// polling every couple of seconds. Accounts without a key keep the polling
 	// path, so an un-migrated auths directory still works.
 	if acc.APIKey != "" {
-		newCursor, err := s.streamViaPublic(ctx, acc.APIKey, jamID, cursor, s.firstTokenTimeout(model), emit, early)
+		newCursor, stoppedAtTranscript, err := s.streamViaPublic(ctx, acc.APIKey, jamID, cursor, s.firstTokenTimeout(model), emit, early)
 		cursor = newCursor
 		s.sess.updateCursor(key, cursor)
 		if err == nil {
+			if stoppedAtTranscript {
+				// A committed transcript can arrive before the run's terminal
+				// event. Remember that the cursor may still have trailing
+				// events; the next warm turn re-anchors before sending.
+				s.sess.markCursorResync(key)
+			}
 			if req != nil && req.usage.empty() {
 				if u := s.fetchTurnUsage(ctx, jwt, org, jamID, collectBefore, start); u != nil {
 					req.usage.add(u)
@@ -1503,7 +1582,7 @@ func (s *Server) publicClient(apiKey string) *publicapi.Client {
 // emitting text as it arrives. cursor is the last event ID already consumed
 // for this thread; only events after it are considered. It returns the latest
 // event ID seen so the session can resume without replaying old transcripts.
-func (s *Server) streamViaPublic(ctx context.Context, apiKey, jamID, cursor string, stallTimeout time.Duration, emit func(string) error, live ...*earlyStream) (lastID string, retErr error) {
+func (s *Server) streamViaPublic(ctx context.Context, apiKey, jamID, cursor string, stallTimeout time.Duration, emit func(string) error, live ...*earlyStream) (lastID string, stoppedAtTranscript bool, retErr error) {
 	pub := s.publicClient(apiKey)
 	acc := publicapi.NewAccumulator()
 	lastID = cursor
@@ -1573,6 +1652,7 @@ func (s *Server) streamViaPublic(ctx context.Context, apiKey, jamID, cursor stri
 				Source string `json:"source"`
 			}
 			if json.Unmarshal([]byte(f.Data), &m) == nil && m.Source == "assistant" {
+				stoppedAtTranscript = true
 				return errStopStream
 			}
 		}
@@ -1580,26 +1660,26 @@ func (s *Server) streamViaPublic(ctx context.Context, apiKey, jamID, cursor stri
 	})
 	if err != nil && !errors.Is(err, errStopStream) {
 		if emitted > 0 {
-			return lastID, fmt.Errorf("%w after %d chunks: %w", errPartialStream, emitted, err)
+			return lastID, false, fmt.Errorf("%w after %d chunks: %w", errPartialStream, emitted, err)
 		}
 		if stallTimeout > 0 && guard.Fired() && ctx.Err() == nil {
-			return lastID, fmt.Errorf("no progress for %s: %w", stallTimeout, errNoProgress)
+			return lastID, false, fmt.Errorf("no progress for %s: %w", stallTimeout, errNoProgress)
 		}
-		return lastID, err
+		return lastID, false, err
 	}
 	if err == nil && emitted > 0 && !acc.Done() {
-		return lastID, errPartialStream
+		return lastID, stoppedAtTranscript, errPartialStream
 	}
 	if acc.Err() != nil {
-		return lastID, acc.Err()
+		return lastID, false, acc.Err()
 	}
 	if acc.Text() == "" {
 		if stallTimeout > 0 && guard.Fired() && ctx.Err() == nil {
-			return lastID, fmt.Errorf("no progress for %s: %w", stallTimeout, errNoProgress)
+			return lastID, false, fmt.Errorf("no progress for %s: %w", stallTimeout, errNoProgress)
 		}
-		return lastID, fmt.Errorf("public stream produced no text")
+		return lastID, false, fmt.Errorf("public stream produced no text")
 	}
-	return lastID, nil
+	return lastID, stoppedAtTranscript && !acc.Done(), nil
 }
 
 // reasoningFallbackAllowed reports whether a reasoning-only turn may be
@@ -1870,6 +1950,7 @@ func (s *Server) runWithRotation(ctx context.Context, key string, req *chatReque
 
 		replyMu.Lock()
 		replySig := replyDigest(replyText.String(), replyCalls)
+		histSig := nextHistorySig(req.Messages, replyText.String(), replyCalls)
 		replyMu.Unlock()
 		out := turnOutcome{TextChunks: textChunks, ToolCalls: toolCalls, ReplySig: replySig}
 		if err == nil {
@@ -1882,7 +1963,7 @@ func (s *Server) runWithRotation(ctx context.Context, key string, req *chatReque
 
 		if err == nil {
 			if res != nil && (textChunks > 0 || toolCalls > 0) {
-				s.sess.markTurn(key, res.Footprint, replySig, res.InstrSig, res.SystemSig)
+				s.sess.markTurn(key, res.Footprint, replySig, histSig, res.InstrSig, res.SystemSig)
 			}
 			return out, nil
 		}
