@@ -267,6 +267,18 @@ func (c *Client) UploadFile(ctx context.Context, name, mediaType string, data []
 
 var ErrFileUpload = errors.New("upload file bytes")
 
+// fileUploadError wraps ErrFileUpload and marks the failure as a shared
+// storage dependency problem: it is a server-side error (HTTP 503 at the
+// gateway) but says nothing about the Capy account's health, so the account
+// pool must not count it as a transient account failure or trip its breaker.
+type fileUploadError struct{ reason string }
+
+func (e *fileUploadError) Error() string        { return ErrFileUpload.Error() + ": " + e.reason }
+func (e *fileUploadError) Unwrap() error        { return ErrFileUpload }
+func (e *fileUploadError) StorageFailure() bool { return true }
+
+func newFileUploadError(reason string) error { return &fileUploadError{reason: reason} }
+
 // Retry only the idempotent PUT. Never redeclare the file or replay a model
 // request. Neither URL errors nor storage response bodies are safe to log.
 func (c *Client) putFile(ctx context.Context, target, mediaType string, data []byte) error {
@@ -281,7 +293,7 @@ func (c *Client) putFile(ctx context.Context, target, mediaType string, data []b
 		req, err := http.NewRequestWithContext(putCtx, http.MethodPut, target, bytes.NewReader(data))
 		if err != nil {
 			cancel()
-			return fmt.Errorf("%w: invalid upload target", ErrFileUpload)
+			return newFileUploadError("invalid upload target")
 		}
 		req.Header.Set("Content-Type", mediaType)
 		resp, err := client.Do(req)
@@ -314,7 +326,7 @@ func (c *Client) putFile(ctx context.Context, target, mediaType string, data []b
 			return err
 		}
 		if !retry || attempt == attempts {
-			return fmt.Errorf("%w: %s (attempt %d/%d)", ErrFileUpload, reason, attempt, attempts)
+			return newFileUploadError(fmt.Sprintf("%s (attempt %d/%d)", reason, attempt, attempts))
 		}
 		select {
 		case <-ctx.Done():

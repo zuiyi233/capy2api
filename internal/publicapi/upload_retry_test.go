@@ -62,5 +62,9 @@ func TestUploadFailuresHideSignedTarget(t *testing.T) {
 		if !errors.Is(err, ErrFileUpload) || strings.Contains(err.Error(), "private") || calls != want {
 			t.Fatalf("status=%d calls=%d err=%v", status, calls, err)
 		}
+		var sf interface{ StorageFailure() bool }
+		if !errors.As(err, &sf) || !sf.StorageFailure() {
+			t.Fatalf("status=%d upload error is not marked as shared storage failure: %v", status, err)
+		}
 	}
 }

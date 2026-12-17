@@ -1,10 +1,13 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	nethttp "net/http"
 	"testing"
 
+	"capy2api/internal/config"
 	"capy2api/internal/publicapi"
 )
 
@@ -70,5 +73,29 @@ func TestRetryableUpstream(t *testing.T) {
 func TestRetryableUpstreamRejects401(t *testing.T) {
 	if retryableUpstream(errors.New("POST /app/me -> 401: capy/Unauthorized")) {
 		t.Fatal("401 should not be retried on another account")
+	}
+}
+
+type storageNeutralTestError struct{}
+
+func (storageNeutralTestError) Error() string {
+	return "upload file bytes: storage status 503 (attempt 3/3)"
+}
+func (storageNeutralTestError) Unwrap() error        { return publicapi.ErrFileUpload }
+func (storageNeutralTestError) StorageFailure() bool { return true }
+
+func TestFileUploadFailureStaysUpstreamError(t *testing.T) {
+	s := New(config.Defaults(), nil, nil, nil)
+	err := fmt.Errorf("upload image: %w", storageNeutralTestError{})
+	if retryableUpstream(err) {
+		t.Fatal("storage upload failure must not rotate accounts")
+	}
+	aerr := s.classifyChatError(err, context.Background())
+	if aerr == nil || aerr.Status != nethttp.StatusServiceUnavailable || aerr.Code != "upstream_error" {
+		t.Fatalf("classifyChatError = %+v, want 503 upstream_error", aerr)
+	}
+	code, _ := streamErrorInfo(err)
+	if code != "upstream_error" {
+		t.Fatalf("streamErrorInfo code = %q, want upstream_error", code)
 	}
 }

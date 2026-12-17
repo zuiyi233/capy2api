@@ -70,6 +70,10 @@ const (
 	// error). They say nothing about the account, so they must not trip its
 	// breaker, shrink its adaptive limit, or poison its latency samples.
 	FailureClient
+	// FailureStorage is a shared storage/dependency failure (for example a
+	// presigned file upload failing). It is a server-side error, not a client
+	// error, but it also says nothing about the account's health.
+	FailureStorage
 )
 
 func (k FailureKind) String() string {
@@ -82,6 +86,8 @@ func (k FailureKind) String() string {
 		return "device_offline"
 	case FailureClient:
 		return "client_error"
+	case FailureStorage:
+		return "storage_error"
 	default:
 		return "transient"
 	}
@@ -96,6 +102,18 @@ type accountNeutral interface {
 func isAccountNeutral(err error) bool {
 	var n accountNeutral
 	return errors.As(err, &n) && n.AccountNeutral()
+}
+
+// storageFailure is implemented by shared-dependency errors (such as presigned
+// file upload failures) that should not affect account health but must still
+// surface as upstream/server errors rather than HTTP 400 client errors.
+type storageFailure interface {
+	StorageFailure() bool
+}
+
+func isStorageFailure(err error) bool {
+	var f storageFailure
+	return errors.As(err, &f) && f.StorageFailure()
 }
 
 func hasHTTPStatus(msg string, codes ...int) bool {
@@ -114,6 +132,9 @@ func hasHTTPStatus(msg string, codes ...int) bool {
 func ClassifyError(err error) FailureKind {
 	if err == nil {
 		return FailureTransient
+	}
+	if isStorageFailure(err) {
+		return FailureStorage
 	}
 	if isAccountNeutral(err) || errors.Is(err, context.Canceled) {
 		return FailureClient
@@ -139,6 +160,18 @@ func ClassifyError(err error) FailureKind {
 // treated as an account/upstream outage.
 func IsClientError(err error) bool {
 	return err != nil && ClassifyError(err) == FailureClient
+}
+
+// IsAccountNeutralError reports whether err describes the request or a shared
+// dependency rather than this account's health. Both client errors and storage
+// failures leave the account state untouched; only client errors map to HTTP
+// 400 at the protocol layer.
+func IsAccountNeutralError(err error) bool {
+	if err == nil {
+		return false
+	}
+	kind := ClassifyError(err)
+	return kind == FailureClient || kind == FailureStorage
 }
 
 func containsAny(s string, needles ...string) bool {
@@ -602,13 +635,13 @@ func (l *Lease) NoteFirstToken(d time.Duration) {
 // NoteResult records the attempt outcome and, when the lease is released,
 // turns it into one latency sample.
 func (l *Lease) NoteResult(err error) {
-	// Request-level/validation errors do not describe account health and must
-	// not enter its success or latency window.
-	if IsClientError(err) {
+	// Request-level/validation/storage errors do not describe account health
+	// and must not enter its success or latency window.
+	if kind := ClassifyError(err); kind == FailureClient || kind == FailureStorage {
 		l.noteMu.Lock()
 		l.noted = false
 		l.noteMu.Unlock()
-		l.Entry.NoteClientError(err)
+		l.Entry.NoteNeutralError(err, kind)
 		return
 	}
 	l.noteMu.Lock()
@@ -1492,9 +1525,9 @@ func (e *Entry) NoteResult(err error) {
 	}
 
 	kind := ClassifyError(err)
-	if kind == FailureClient {
+	if kind == FailureClient || kind == FailureStorage {
 		e.lastErr = err.Error()
-		e.lastKind = FailureClient
+		e.lastKind = kind
 		e.mu.Unlock()
 		return
 	}
@@ -1562,12 +1595,17 @@ func maxInt(a, b int) int {
 // only. It deliberately leaves fails, breaker state, adaptive limit and the
 // latency window untouched.
 func (e *Entry) NoteClientError(err error) {
+	e.NoteNeutralError(err, FailureClient)
+}
+
+// NoteNeutralError records an account-neutral failure for diagnostics only.
+func (e *Entry) NoteNeutralError(err error, kind FailureKind) {
 	if err == nil {
 		return
 	}
 	e.mu.Lock()
 	e.lastErr = err.Error()
-	e.lastKind = FailureClient
+	e.lastKind = kind
 	e.mu.Unlock()
 }
 

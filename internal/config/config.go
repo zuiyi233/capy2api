@@ -172,6 +172,9 @@ type Config struct {
 		PrewarmModel string `json:"prewarm_model,omitempty"`
 		// UsageFetchTimeout bounds the app-API lookup used to fill token
 		// usage when the public SSE stream omitted it. 0 disables the lookup.
+		// The app API's events endpoint has multi-second tail latency, so a
+		// short 1.5s cap intermittently produced 0/0 usage; 4s covers the
+		// observed tail without holding a response indefinitely.
 		UsageFetchTimeout Duration `json:"usage_fetch_timeout,omitempty"`
 	} `json:"upstream"`
 
@@ -340,7 +343,7 @@ func Defaults() *Config {
 	c.Upstream.CompactWarnTokens = 300000
 	c.Upstream.CompactRotateTokens = 0
 	c.Upstream.PrewarmJams = 0
-	c.Upstream.UsageFetchTimeout = Duration(1500 * time.Millisecond)
+	c.Upstream.UsageFetchTimeout = Duration(4 * time.Second)
 	// This gateway exists to expose Capy's free tiers, so the restriction is on
 	// by default.
 	c.Models.AdsOnly = true

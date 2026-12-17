@@ -9,6 +9,16 @@ import (
 	"capy2api/internal/upstream"
 )
 
+const (
+	// usageFetchAttempts covers the common commit race where the public SSE
+	// transcript arrives a moment before the assistant event with usage is
+	// listable through the app API. Each attempt costs one small events query.
+	usageFetchAttempts = 2
+	// A handful of tail events is enough: the terminal assistant event is
+	// followed at most by a message-delivered tool result / notification.
+	usageFetchEventLimit = 10
+)
+
 // fetchTurnUsage reads the committed assistant event from the app API when
 // the public SSE stream did not carry token usage. It is bounded by
 // upstream.usage_fetch_timeout so a slow app API cannot hold the response.
@@ -22,12 +32,27 @@ func (s *Server) fetchTurnUsage(ctx context.Context, jwt, org, jamID, beforeCurs
 	}
 	fctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	events, err := s.client.ListEvents(fctx, jwt, org, jamID, 30)
-	if err != nil {
-		log.Printf("chat: usage fetch jam=%s: %v", jamID, err)
-		return nil
+	var lastErr error
+	for attempt := 1; attempt <= usageFetchAttempts; attempt++ {
+		events, err := s.client.ListEvents(fctx, jwt, org, jamID, usageFetchEventLimit)
+		if err == nil {
+			if u := findAssistantUsage(events, beforeCursor, turnStart); u != nil {
+				return u
+			}
+		} else {
+			lastErr = err
+			if fctx.Err() != nil {
+				break
+			}
+		}
+		if attempt == usageFetchAttempts {
+			break
+		}
 	}
-	return findAssistantUsage(events, beforeCursor, turnStart)
+	if lastErr != nil {
+		log.Printf("chat: usage fetch jam=%s: %v", jamID, lastErr)
+	}
+	return nil
 }
 
 // findAssistantUsage returns the latest committed assistant usage after the

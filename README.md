@@ -61,7 +61,7 @@ OpenAI 客户端 ──► capy2api ──► api.capy.ai ──► Capy agent�
 > 取消、`invalid_tool_call`）快速失败，不轮转账号、不惩罚账号池。请求体默认上限 32 MB
 > （`server.max_body_mb` / `CAPY2API_MAX_BODY_MB`），超限显式返回 413 `request_too_large`。
 > 流式请求带 `stream_options.include_usage=true` 时会在 `[DONE]` 前追加 usage 帧；所有传输路径（含
-> public SSE）在回合结束后会按 `upstream.usage_fetch_timeout`（默认 1.5s，0 关闭）从 app API 回填
+> public SSE）在回合结束后会按 `upstream.usage_fetch_timeout`（默认 4s，0 关闭）从 app API 回填
 > token usage，因此 Chat / Anthropic / Responses 的 usage 不再恒为 0。
 >
 > 协议兼容层（2026-12-17 续）：三种入口共用同一套账号池、会话粘性、工具桥接、首字指标与错误分级。
@@ -91,7 +91,7 @@ OpenAI 客户端 ──► capy2api ──► api.capy.ai ──► Capy agent�
 - `upstream.prewarm_jams` 默认关闭。启用后可设置 `upstream.prewarm_model` 为单个模型 ID，留空则不限制模型。预热会额外创建上游会话；未确认初始化回合结束时走普通新建流程。
 - Responses 的 `reasoning.effort`、Chat 的 `reasoning_effort`、Messages 的 `output_config.effort` 只作用于当前请求。Particle-1 映射至 low/medium/high；DeepSeek V4.1 Flash Ads、GLM 5.3 Flash Ads 映射至 low/high/max（medium → high，xhigh → max）。none/minimal 使用最低档，不代表关闭思考。未知模型沿用 `upstream.reasoning_mode`。
 - `upstream.max_prompt_chars` 按 UTF-8 **字节**计，默认 120000，并非模型上下文窗口。优先保留指令与最新输入；无法容纳时返回 `prompt_too_large`。Responses 可用 `previous_response_id` 延续同一会话（仅服务端内存映射，重启丢失；未知/过期 id 返回 400），跨重启或未命中时仍需回传历史。
-- 回合结束后会在限定超时内从 app API 回填 assistant 用量并随响应返回（`upstream.usage_fetch_timeout` 默认 `1500ms`，设为 `0` 关闭）；超时或上游未提供用量时计数可能为 0。流式输出中断会报告错误，收到部分正文不代表回合完成。
+- 回合结束后会在限定超时内从 app API 回填 assistant 用量并随响应返回（`upstream.usage_fetch_timeout` 默认 `4000ms`，设为 `0` 关闭）；超时或上游未提供用量时计数可能为 0。流式输出中断会报告错误，收到部分正文不代表回合完成。
 - **流式稳健性与模型差异**（2026-12-17 续）：`streamViaPublic` 在 SSE 断流/异常 EOF/5xx 时会携带 `after=<lastEventID>` 重连（最多 3 次、间隔 150ms），复用同一 `Accumulator` 继续对账，已下发的前缀不会重复；4xx、事件级错误和 stall 不重试。`realtime.subscribe_wait` 默认 `0`（非阻塞检查订阅就绪，不增加首字延迟；可设正时长换取更强首包保证），`realtime.terminal_only_models` 默认 `["deepseek/"]`（可用 `[]` 或 env `CAPY2API_REALTIME_TERMINAL_ONLY_MODELS=none` 关闭），控制是否忽略 provisional `text-delta`。`reqlog` 新增 `content_chunks` / `reasoning_chunks` / `last_content_ms` / `stream_gap_ms` / `stream_reconnects` / `stream_one_block`，日志有 `stream stats` 行。注意：DeepSeek 等模型正文最终快照可能只能整块到达（reasoning 仍逐块流式）；网关无法为上游未提供的 token 增量凭空造流。
 
 ## 快速开始

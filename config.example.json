@@ -60,7 +60,7 @@
     "plain_text_directive": true,
     "prewarm_jams": 0,
     "prewarm_model": "",
-    "usage_fetch_timeout": "1500ms"
+    "usage_fetch_timeout": "4s"
   },
 
   "models": {

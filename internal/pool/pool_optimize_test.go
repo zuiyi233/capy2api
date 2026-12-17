@@ -3,6 +3,7 @@ package pool
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -277,6 +278,51 @@ type neutralTestError struct{}
 
 func (neutralTestError) Error() string        { return "invalid tool call: bad arguments" }
 func (neutralTestError) AccountNeutral() bool { return true }
+
+type storageTestError struct{}
+
+func (storageTestError) Error() string        { return "upload file bytes: storage status 503 (attempt 3/3)" }
+func (storageTestError) StorageFailure() bool { return true }
+
+func TestStorageFailureIsAccountNeutralButNotClientError(t *testing.T) {
+	err := fmt.Errorf("upload image: %w", storageTestError{})
+	if got := ClassifyError(err); got != FailureStorage {
+		t.Fatalf("ClassifyError = %v, want FailureStorage", got)
+	}
+	if IsClientError(err) {
+		t.Fatal("storage failure must not be treated as HTTP 400 client error")
+	}
+	if !IsAccountNeutralError(err) {
+		t.Fatal("storage failure should be account neutral")
+	}
+
+	p, _ := newTestPool(t, 0, time.Second, 2, "u1")
+	p.cfg.Pool.Adaptive = true
+	e := p.Get("u1")
+	e.mu.Lock()
+	e.maxLimit = 2
+	e.limit = 2
+	e.mu.Unlock()
+	for i := 0; i < 5; i++ {
+		l, aerr := p.Acquire(context.Background(), nil, "")
+		if aerr != nil {
+			t.Fatalf("acquire #%d: %v", i, aerr)
+		}
+		l.NoteResult(err)
+		l.Release()
+	}
+	e.mu.Lock()
+	fails, limit, samples, lastKind := e.fails, e.limit, len(e.samples), e.lastKind
+	e.mu.Unlock()
+	healthy := e.Healthy()
+	if !healthy || fails != 0 || limit != 2 || samples != 0 {
+		t.Fatalf("storage failure polluted account: healthy=%v fails=%d limit=%d samples=%d",
+			healthy, fails, limit, samples)
+	}
+	if lastKind != FailureStorage {
+		t.Fatalf("lastKind = %v, want FailureStorage", lastKind)
+	}
+}
 
 func TestClientErrorsDoNotPenalizeAccount(t *testing.T) {
 	p, _ := newTestPool(t, 0, time.Second, 2, "u1")

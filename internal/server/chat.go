@@ -1193,7 +1193,7 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 		}
 	}()
 	defer func() {
-		if retErr != nil && jamID != "" && (errors.Is(retErr, context.Canceled) || !pool.IsClientError(retErr)) {
+		if retErr != nil && jamID != "" && (errors.Is(retErr, context.Canceled) || !pool.IsAccountNeutralError(retErr)) {
 			s.sess.markRotate(key, "interrupted_turn")
 		}
 		if retErr != nil || jamID == "" {

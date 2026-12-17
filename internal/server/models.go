@@ -4,6 +4,7 @@ import (
 	"context"
 	"log"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -426,12 +427,60 @@ func (s *Server) modelAllowed(ctx context.Context, id string) bool {
 	return containsFree(free, id)
 }
 
+// visionModelPrefixes lists the free Capy models that accept real image
+// input. The upstream catalogue does not expose modality metadata, so this is
+// the explicit capability table used by /v1/models clients. Checked against the
+// live free set on 2026-12-17: particle/particle-1 is text-only, while
+// DeepSeek V4.1 Flash and Zhipu GLM-5.3-Flash are vision-capable.
+var visionModelPrefixes = []string{
+	"deepseek/deepseek-v4.1-flash",
+	"zai/glm-5.3-flash",
+}
+
+func modelSupportsImage(id string) bool {
+	id = strings.TrimSpace(strings.ToLower(id))
+	for _, prefix := range visionModelPrefixes {
+		if id == prefix || id == prefix+"-ads" {
+			return true
+		}
+		// Dated aliases such as deepseek-v4.1-flash-1017 keep vision; other
+		// named variants (e.g. a hypothetical -lite) do not.
+		if suffix, ok := strings.CutPrefix(id, prefix+"-"); ok && suffix != "" {
+			digits := true
+			for _, r := range suffix {
+				if r < '0' || r > '9' {
+					digits = false
+					break
+				}
+			}
+			if digits {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func modelModalities(id string) map[string]any {
+	input := []string{"text"}
+	if modelSupportsImage(id) {
+		input = append(input, "image")
+	}
+	return map[string]any{"input": input, "output": []string{"text"}}
+}
+
 // decorateModelObject adds capability hints that agent clients (Cline,
 // Magpie, OpenAI Responses SDKs) read when deciding whether a model can be
-// used for text + reasoning. Existing fields from upstream are preserved.
+// used for text, images and reasoning. Existing fields from upstream are
+// preserved.
 func decorateModelObject(obj map[string]any) map[string]any {
+	id, _ := obj["id"].(string)
+	vision := modelSupportsImage(id)
 	if _, ok := obj["modalities"]; !ok {
-		obj["modalities"] = map[string]any{"input": []string{"text"}}
+		obj["modalities"] = modelModalities(id)
+	}
+	if _, ok := obj["supports_vision"]; !ok {
+		obj["supports_vision"] = vision
 	}
 	if _, ok := obj["supports_reasoning"]; !ok {
 		obj["supports_reasoning"] = true

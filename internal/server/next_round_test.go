@@ -93,6 +93,37 @@ func TestFetchTurnUsageFromAppAPI(t *testing.T) {
 	}
 }
 
+func TestFetchTurnUsageRetriesWhenUsageEventCommitsLate(t *testing.T) {
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if calls == 1 {
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": []map[string]any{
+				{"id": "ev_001", "kind": "assistant", "payload": map[string]any{"text": "half committed"}},
+			}})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"items": []map[string]any{
+			{"id": "ev_002", "kind": "assistant", "payload": map[string]any{
+				"createdAt": "2026-12-17T10:00:05Z",
+				"usage":     map[string]any{"inputTokens": 321, "outputTokens": 45},
+			}},
+		}})
+	}))
+	defer srv.Close()
+	cfg := config.Defaults()
+	cfg.API.Base = srv.URL
+	s := New(cfg, nil, nil, upstream.NewClient(cfg))
+	start := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+	u := s.fetchTurnUsage(context.Background(), "jwt", "org_1", "jam_1", "ev_000", start)
+	if u == nil || u.InputTokens != 321 || u.OutputTokens != 45 {
+		t.Fatalf("usage=%+v calls=%d", u, calls)
+	}
+	if calls != 2 {
+		t.Fatalf("calls=%d, want 2", calls)
+	}
+}
+
 func TestFetchTurnUsageDisabledByZeroTimeout(t *testing.T) {
 	cfg := config.Defaults()
 	cfg.Upstream.UsageFetchTimeout = 0

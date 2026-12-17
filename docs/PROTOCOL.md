@@ -812,7 +812,7 @@ Capy agent 的内置工具与 OpenAI 客户端 `tools` 不是同一体系，因�
 - **流式 usage 兼容**：请求带 `stream_options.include_usage=true` 时，在 `finish_reason` 帧与 `[DONE]`
   之间追加一个 `choices:[]` 的 usage 帧；usage 来自回合后 app API 回填（见 §11.8）。
 - **回合后 usage 回填**：公开 SSE 路径（有 org API key 时的主路径）的 transcript 帧不带 usage，因此
-  成功回合后在 `upstream.usage_fetch_timeout`（默认 1.5s，0 关闭）内调 `GET /app/orgs/{org}/jams/{jam}/events?limit=30`
+  成功回合后在 `upstream.usage_fetch_timeout`（默认 4s，0 关闭）内最多尝试 2 次调 `GET /app/orgs/{org}/jams/{jam}/events?limit=10`
   取最新 `kind=="assistant"` 且 `usage.inputTokens>0`、事件 ID 大于本轮起点 cursor、创建时间不早于回合
   开始前 2s 的事件，累加到请求 usage；收集器 `collectTurnCache` 复用这份 usage，不再重复 ListEvents。
 
@@ -892,8 +892,9 @@ Capy agent 的内置工具与 OpenAI 客户端 `tools` 不是同一体系，因�
     `continuationKey`，`resolveSession` 以 `previous_response_id` 为最高优先级直接绑定原会话粘性键；
     id 未知/过期/跨 key 返回 400 `invalid_request`。只有成功完成（非流式 200 或流式 `response.completed`）
     的响应才写入映射；非流式 id 与流式 `Start` 生成的 `resp_...` 一致。映射不落盘，重启后失效。
-- **模型清单兼容**：`/v1/models` 每个条目补 `modalities: {"input":["text"]}` 与
-  `supports_reasoning: true`（已有字段不覆盖）；新增 `GET /v1/models/{model...}`，支持含 `/` 的模型 id
+- **模型清单兼容**：`/v1/models` 每个条目补 `modalities` 与 `supports_reasoning`（已有字段不覆盖）。
+  当前免费模型里 `deepseek/deepseek-v4.1-flash*`、`zai/glm-5.3-flash*` 标为 `input:["text","image"]` / `supports_vision:true`，
+  其余（如 `particle/particle-1`）保持 `input:["text"]` / `supports_vision:false`；新增 `GET /v1/models/{model...}`，支持含 `/` 的模型 id
   （如 `particle/particle-1`），隐藏或未知模型返回 404 `model_not_found`。
 - **162 验证**：见 `docs/OPTIMIZATION_BACKLOG.md` 末尾「协议兼容层」章节（162 真模型 e2e 覆盖 Anthropic
   非流式/流式/工具调用/工具结果续轮、Responses 非流式/流式/工具调用/工具结果续轮、OpenAI Chat 流式与
@@ -912,16 +913,18 @@ Capy agent 的内置工具与 OpenAI 客户端 `tools` 不是同一体系，因�
   `{fileId,name,mediaType,sizeBytes}` 全字段，只给 `fileId/name` 会 400；上传成功后已补齐。
 - **会话语义**：图片摘要纳入 `promptKey` / `requestDigest`，避免同文不同图碰撞；纯图片轮次的
   `transcriptBlock` 记为 `[attached image]` / `[attached N images]`。
-- **162 实测**：64×64 纯红 PNG data URI 经 OpenAI Chat（200，`Red`）、Anthropic（200，`Pink.`）、
-  Responses（200，`Red.`）均能带图回答；畸形 base64 立即 400。模型元数据 `/v1/models` 仍可能标
-  `modalities.input=["text"]`，实际图片能力在 Capy agent 层生效。
+- **162 实测**：128×128 四象限 PNG（左上红/右上绿/左下蓝/右下黄，避免 1×1、64×64 小图失真和可猜）
+  经 OpenAI Chat（非流式/流式）、Anthropic、Responses 三协议对 DeepSeek 与 GLM-5.3-Flash 均正确回答
+  `红/绿/蓝/黄`，usage 非零；`/v1/models` 能力字段按模型显式维护：DeepSeek/GLM 为 `input:["text","image"]`
+  + `supports_vision:true`，Particle 为 `input:["text"]` + `supports_vision:false`（未对其图片请求做拒绝/拦截，
+  上游 Capy agent 层仍可能处理图片）。畸形 base64 立即 400。
 - **未支持**：非图片文件（PDF/音频/视频）、Responses/Chat 的 `file_id` 引用、内网 URL。
 
 ### 11.8 P0/P1 稳健性收尾：public SSE usage 回填、`previous_response_id`、CI（2026-12-17 续）
 
 - **public SSE usage 回填**：`streamViaPublic` 成功返回后若 `req.usage.empty()`，调用
-  `fetchTurnUsage`（`internal/server/usage_fetch.go`）在 `upstream.usage_fetch_timeout`（默认 `1500ms`，
-  `0` 关闭）内读 app API 事件列表，取最新匹配 assistant 用量并 `req.usage.add`。Anthropic / Responses /
+  `fetchTurnUsage`（`internal/server/usage_fetch.go`）在 `upstream.usage_fetch_timeout`（默认 `4s`，
+  `0` 关闭）内读 app API 事件列表（最多 2 次尝试、`limit=10`，共用一个总预算），取最新匹配 assistant 用量并 `req.usage.add`。Anthropic / Responses /
   OpenAI Chat 的流式与非流式响应都共享这一用量，`stream_options.include_usage` 与 Anthropic
   `message_delta.usage` / Responses `response.completed.response.usage` 不再恒为 0；`collectTurnCache`
   收到 `knownUsage` 时跳过一次 ListEvents。超时或查询失败只记日志、不改变已成功回合的结果。
