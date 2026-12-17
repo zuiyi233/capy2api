@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+
+	"capy2api/internal/publicapi"
 )
 
 // The rotation budget is finite, so misclassifying a deterministic failure as
@@ -15,6 +17,11 @@ func TestRetryableUpstream(t *testing.T) {
 		err  error
 		want bool
 	}{
+		{
+			name: "exhausted upload retries must not rotate accounts",
+			err:  fmt.Errorf("upload image: %w: storage status 503", publicapi.ErrFileUpload),
+			want: false,
+		},
 		{
 			name: "device offline is the case this exists for",
 			err:  errors.New(`POST /orgs/org_x/jams -> 400: {"_tag":"capy/InvalidRequest","message":"This device is offline"}`),

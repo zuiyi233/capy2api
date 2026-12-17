@@ -1929,7 +1929,7 @@ func isDeviceOffline(err error) bool {
 // failures (bad request, rejected credential) must not be retried, or a broken
 // account would burn the whole rotation budget on every call.
 func retryableUpstream(err error) bool {
-	if err == nil {
+	if err == nil || errors.Is(err, publicapi.ErrFileUpload) {
 		return false
 	}
 	// Request-level or model-validation failures are deterministic for this

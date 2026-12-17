@@ -4,11 +4,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
+	"syscall"
+	"time"
 
 	"capy2api/internal/config"
 	"capy2api/internal/netutil"
@@ -255,23 +259,69 @@ func (c *Client) UploadFile(ctx context.Context, name, mediaType string, data []
 	if strings.TrimSpace(t.FileID) == "" || strings.TrimSpace(t.URL) == "" {
 		return MessageFile{}, fmt.Errorf("upload file: target missing fileId or url")
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, t.URL, bytes.NewReader(data))
-	if err != nil {
+	if err := c.putFile(ctx, t.URL, mediaType, data); err != nil {
 		return MessageFile{}, err
 	}
-	// The presigned URL is its own credential: do not send Authorization.
-	req.ContentLength = int64(len(data))
-	req.Header.Set("Content-Type", mediaType)
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return MessageFile{}, fmt.Errorf("upload file bytes: %w", err)
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return MessageFile{}, statusError("upload file bytes", resp)
-	}
-	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, resp.Body)
 	return MessageFile{FileID: t.FileID, Name: name}, nil
+}
+
+var ErrFileUpload = errors.New("upload file bytes")
+
+// Retry only the idempotent PUT. Never redeclare the file or replay a model
+// request. Neither URL errors nor storage response bodies are safe to log.
+func (c *Client) putFile(ctx context.Context, target, mediaType string, data []byte) error {
+	client := *c.http
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	const attempts = 3
+	for attempt := 1; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		putCtx, cancel := context.WithTimeout(ctx, 40*time.Second)
+		req, err := http.NewRequestWithContext(putCtx, http.MethodPut, target, bytes.NewReader(data))
+		if err != nil {
+			cancel()
+			return fmt.Errorf("%w: invalid upload target", ErrFileUpload)
+		}
+		req.Header.Set("Content-Type", mediaType)
+		resp, err := client.Do(req)
+		retry := false
+		reason := "transport failure"
+		if err != nil {
+			var netErr net.Error
+			switch {
+			case errors.As(err, &netErr) && netErr.Timeout():
+				reason, retry = "connection timed out", true
+			case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF),
+				errors.Is(err, syscall.ECONNRESET), errors.Is(err, syscall.EPIPE):
+				reason, retry = "connection interrupted", true
+			}
+		} else {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 8<<10))
+			resp.Body.Close()
+			if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+				cancel()
+				return nil
+			}
+			reason = fmt.Sprintf("storage status %d", resp.StatusCode)
+			switch resp.StatusCode {
+			case 408, 429, 500, 502, 503, 504:
+				retry = true
+			}
+		}
+		cancel()
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !retry || attempt == attempts {
+			return fmt.Errorf("%w: %s (attempt %d/%d)", ErrFileUpload, reason, attempt, attempts)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Duration(attempt) * 300 * time.Millisecond):
+		}
+	}
 }
 
 // SendMessage posts a message into an existing thread.
