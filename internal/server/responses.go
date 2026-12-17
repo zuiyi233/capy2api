@@ -19,6 +19,14 @@ import (
 // This adapter converts in both directions and shares the chat pipeline.
 
 type responsesRequest struct {
+	Text struct {
+		Format struct {
+			Type   string `json:"type"`
+			Schema struct {
+				Properties map[string]json.RawMessage `json:"properties"`
+			} `json:"schema"`
+		} `json:"format"`
+	} `json:"text"`
 	Reasoning struct {
 		Effort string `json:"effort"`
 	} `json:"reasoning"`
@@ -70,6 +78,11 @@ func responsesToChat(rr *responsesRequest) (*chatRequest, error) {
 		PromptCacheKey:     rr.PromptCacheKey,
 		previousResponseID: strings.TrimSpace(rr.PreviousResponse),
 	}
+	// Codex can request a suggested next prompt with the foreground session ID.
+	format := rr.Text.Format
+	_, suggestion := format.Schema.Properties["suggestion"]
+	req.suggestion = strings.TrimSpace(rr.PreviousResponse) == "" &&
+		format.Type == "json_schema" && suggestion && len(format.Schema.Properties) == 1
 	if strings.TrimSpace(rr.Instructions) != "" {
 		req.Messages = append(req.Messages, chatMessage{Role: "system", Content: jsonString(rr.Instructions)})
 	}

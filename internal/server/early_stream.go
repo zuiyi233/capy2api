@@ -23,19 +23,20 @@ import (
 // the other catch up, and overlapping chunks collapse without duplicates or
 // gaps.
 type earlyStream struct {
-	progress   atomic.Uint64
-	watch      atomic.Pointer[stallGuard]
-	mu         sync.Mutex
-	emit       func(string) error
-	reasoning  func(string) error
-	rtBytes    int
-	pubBytes   int
-	clientText strings.Builder
-	finalReady chan struct{}
-	rtStop     bool
-	pubStop    bool
-	closed     bool
-	err        error
+	terminalOnly bool
+	progress     atomic.Uint64
+	watch        atomic.Pointer[stallGuard]
+	mu           sync.Mutex
+	emit         func(string) error
+	reasoning    func(string) error
+	rtBytes      int
+	pubBytes     int
+	clientText   strings.Builder
+	finalReady   chan struct{}
+	rtStop       bool
+	pubStop      bool
+	closed       bool
+	err          error
 }
 
 func newEarlyStream(emit func(string) error, reasoning func(string) error) *earlyStream {
@@ -136,6 +137,11 @@ func (e *earlyStream) RealtimeBytes() int {
 // records first-output timing. Shared by the persistent hub and the legacy
 // per-request socket path.
 func feedRealtimeDelta(ctx context.Context, early *earlyStream, tracker *realtime.FinalTextTracker, d realtime.Delta) error {
+	// DeepSeek's preliminary prose can be unrelated to its message_user
+	// answer. Only stream terminal calls; stored prose remains a fallback.
+	if early.terminalOnly && d.Type == "llm-event" && d.Event.Type == "text-delta" {
+		return nil
+	}
 	reasoning := d.Type == "llm-event" && d.Event.Type == "reasoning-delta" && d.Event.Text != ""
 	chunk := tracker.Apply(d)
 	// Wake the authoritative poll on a terminal message, without accepting a

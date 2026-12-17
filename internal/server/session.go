@@ -50,6 +50,14 @@ type chatSession struct {
 	rotateReason string
 }
 
+func (s *chatSession) continues(fp autoFingerprint) bool {
+	// A delta-only client has no assistant history to compare.
+	if !fp.HasAssistant {
+		return true
+	}
+	return s.completed && s.lastReplySig != "" && fp.LastAssistantSig == s.lastReplySig && fp.UserCount >= s.userCount
+}
+
 // autoFingerprint describes the shape of the incoming request for automatic
 // conversation matching.
 type autoFingerprint struct {

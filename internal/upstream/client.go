@@ -721,7 +721,7 @@ const (
 //
 // A null model means "use the thread's current model"; an object overrides it
 // for this message only.
-func (c *Client) SendMessage(ctx context.Context, jwt, orgID, jamID, text, model, delivery string, files ...MessageFile) error {
+func (c *Client) SendMessage(ctx context.Context, jwt, orgID, jamID, text, model, delivery string, files ...MessageFile) (string, error) {
 	if delivery == "" {
 		delivery = c.cfg.Upstream.DefaultDelivery
 	}
@@ -747,12 +747,18 @@ func (c *Client) SendMessage(ctx context.Context, jwt, orgID, jamID, text, model
 	path := fmt.Sprintf("/orgs/%s/jams/%s/message", orgID, jamID)
 	st, body, err := c.do(ctx, http.MethodPost, path, jwt, payload)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if st < 200 || st >= 300 {
-		return statusErr("POST "+path, st, body)
+		return "", statusErr("POST "+path, st, body)
 	}
-	return nil
+	// The accepted user event is the lower bound for this turn's answers.
+	// A successful empty acknowledgement must never cause a duplicate POST.
+	var ack struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(body, &ack)
+	return ack.ID, nil
 }
 
 // Interrupt stops the jam's current turn.
