@@ -39,6 +39,11 @@ type Server struct {
 	createdAt time.Time
 	rotations atomic.Uint64
 
+	// Streaming diagnostics: source divergence during prefix merge and turns
+	// whose visible content arrived as a single block.
+	streamDivergences  atomic.Uint64
+	streamSingleBlocks atomic.Uint64
+
 	// Model refresh single-flight state.
 	refreshMu  sync.Mutex
 	refreshing bool
@@ -48,7 +53,7 @@ type Server struct {
 	// Public API clients are cached per org API key so their HTTP transport
 	// (and TLS connections through the proxy) survives across requests.
 	pubMu      sync.Mutex
-	pubClients map[string]*publicapi.Client
+	pubClients map[string]*pubClientEntry
 
 	// cacheMu guards asynchronous prompt-cache/context aggregates fed by the
 	// post-turn collector.
@@ -77,7 +82,7 @@ func New(cfg *config.Config, p *pool.Pool, auth *capyauth.Manager, client *upstr
 		responses:  newResponseStore(cfg.Pool.StickyTTL.Std(), cfg.Pool.SessionMax*2),
 		models:     newModelCache(modelCacheTTL),
 		keys:       newKeyGate(cfg),
-		pubClients: map[string]*publicapi.Client{},
+		pubClients: map[string]*pubClientEntry{},
 		rtHubs:     map[string]*realtime.Hub{},
 		pwJams:     map[string][]prewarmJam{},
 		pwCreating: map[string]bool{},
@@ -86,8 +91,17 @@ func New(cfg *config.Config, p *pool.Pool, auth *capyauth.Manager, client *upstr
 	}
 	if cfg.Pool.SessionPersist && cfg.DataDir != "" {
 		s.sess.SetPersistPath(filepath.Join(cfg.DataDir, "sessions.json"))
+		s.responses.SetPersistPath(filepath.Join(cfg.DataDir, "responses.json"))
 	}
 	return s
+}
+
+// pubClientEntry tracks a cached public API client with its last-use time for
+// TTL eviction and transport cleanup.
+type pubClientEntry struct {
+	client   *publicapi.Client
+	apiKey   string
+	lastUsed time.Time
 }
 
 // SetRequestLog attaches the request recorder. Must be called before Routes.
@@ -101,6 +115,7 @@ func (s *Server) SetTunnels(m *devicetunnel.Manager) { s.tunnels = m }
 func (s *Server) Start(ctx context.Context) {
 	go s.sess.RunSweeper(ctx)
 	go s.sess.RunPersister(ctx)
+	go s.responses.RunPersister(ctx)
 	go s.runModelRefresher(ctx)
 	go s.runTokenWarmer(ctx)
 	go func() {

@@ -369,12 +369,14 @@ func TestModelListingCapabilitiesAndRetrieve(t *testing.T) {
 		t.Fatalf("list body=%s err=%v", rec.Body.String(), err)
 	}
 	obj := list.Data[0]
-	if obj["supports_reasoning"] != true {
-		t.Fatalf("supports_reasoning missing: %+v", obj)
+	if obj["id"] != "particle/particle-1" || obj["object"] != "model" {
+		t.Fatalf("unexpected model identity: %+v", obj)
 	}
-	mods, _ := obj["modalities"].(map[string]any)
-	if mods == nil {
-		t.Fatalf("modalities missing: %+v", obj)
+	// Capability fields belong to the upstream AI agent, not this gateway.
+	for _, forbidden := range []string{"modalities", "supports_vision", "supports_reasoning"} {
+		if _, ok := obj[forbidden]; ok {
+			t.Fatalf("gateway invented capability field %q: %+v", forbidden, obj)
+		}
 	}
 
 	req = httptest.NewRequest(http.MethodGet, "/v1/models/particle/particle-1", nil)

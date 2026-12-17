@@ -320,9 +320,90 @@ func decodeDataURI(uri string) (mediaType string, data []byte, err error) {
 	return mediaType, []byte(decoded), nil
 }
 
+// blockedMediaCIDRs covers private, loopback, link-local, CGNAT/Tailscale
+// (100.64/10), documentation, multicast, benchmark, NAT64 and other
+// non-public ranges that net.IP.IsPrivate misses.
+var blockedMediaCIDRs = append(
+	[]*net.IPNet{
+		mustParseMediaCIDR4(0, 0, 0, 0, 8),
+		mustParseMediaCIDR4(10, 0, 0, 0, 8),
+		mustParseMediaCIDR4(100, 64, 0, 0, 10),
+		mustParseMediaCIDR4(127, 0, 0, 0, 8),
+		mustParseMediaCIDR4(169, 254, 0, 0, 16),
+		mustParseMediaCIDR4(172, 16, 0, 0, 12),
+		mustParseMediaCIDR4(192, 0, 0, 0, 24),
+		mustParseMediaCIDR4(192, 0, 2, 0, 24),
+		mustParseMediaCIDR4(192, 88, 99, 0, 24),
+		mustParseMediaCIDR4(192, 168, 0, 0, 16),
+		mustParseMediaCIDR4(198, 18, 0, 0, 15),
+		mustParseMediaCIDR4(198, 51, 100, 0, 24),
+		mustParseMediaCIDR4(203, 0, 113, 0, 24),
+		mustParseMediaCIDR4(224, 0, 0, 0, 4),
+		mustParseMediaCIDR4(240, 0, 0, 0, 4),
+	},
+	mustParseMediaCIDRs(
+		"::/128",
+		"::1/128",
+		"::ffff:0:0/96",
+		"64:ff9b::/96",
+		"64:ff9b:1::/48",
+		"100::/64",
+		"2001::/32",
+		"2001:2::/48",
+		"2001:10::/28",
+		"2001:db8::/32",
+		"2002::/16",
+		"fc00::/7",
+		"fe80::/10",
+		"ff00::/8",
+	)...,
+)
+
+func mustParseMediaCIDR4(a, b, c, d byte, bits int) *net.IPNet {
+	mask := net.CIDRMask(bits, 32)
+	return &net.IPNet{IP: net.IPv4(a, b, c, d).To4().Mask(mask), Mask: mask}
+}
+
+func mustParseMediaCIDRs(cidrs ...string) []*net.IPNet {
+	out := make([]*net.IPNet, 0, len(cidrs))
+	for _, raw := range cidrs {
+		_, ipnet, err := net.ParseCIDR(raw)
+		if err != nil {
+			panic("invalid media block CIDR: " + raw)
+		}
+		out = append(out, ipnet)
+	}
+	return out
+}
+
+// isPublicMediaIP reports whether ip is a public unicast destination safe to
+// fetch caller-supplied media from.
+func isPublicMediaIP(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	if v4 := ip.To4(); v4 != nil {
+		for _, cidr := range blockedMediaCIDRs {
+			if len(cidr.Mask) == net.IPv4len && cidr.Contains(v4) {
+				return false
+			}
+		}
+		return true
+	}
+	if !ip.IsGlobalUnicast() {
+		return false
+	}
+	for _, cidr := range blockedMediaCIDRs {
+		if len(cidr.Mask) == net.IPv6len && cidr.Contains(ip) {
+			return false
+		}
+	}
+	return true
+}
+
 // mediaHTTP fetches remote image URLs from caller-supplied requests. Reject
-// private, loopback and link-local targets at dial time so an API client cannot
-// turn the gateway into an internal-network scanner.
+// private, loopback, CGNAT/Tailscale and link-local targets at dial time so an
+// API client cannot turn the gateway into an internal-network scanner.
 var mediaHTTP = newMediaHTTPClient()
 
 func newMediaHTTPClient() *http.Client {
@@ -342,8 +423,7 @@ func newMediaHTTPClient() *http.Client {
 			if ip == nil {
 				return fmt.Errorf("image fetch: unresolved address %q", host)
 			}
-			if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
-				ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() {
+			if !isPublicMediaIP(ip) {
 				return fmt.Errorf("image fetch: address %s is not a public destination", ip)
 			}
 			return nil
@@ -387,7 +467,43 @@ func fetchMediaURL(ctx context.Context, rawURL string) ([]byte, string, error) {
 	if len(data) > maxTurnMediaBytes {
 		return nil, "", fmt.Errorf("image exceeds %d MB limit", maxTurnMediaBytes>>20)
 	}
-	return data, strings.TrimSpace(resp.Header.Get("Content-Type")), nil
+	mediaType, err := validateRemoteImage(resp.Header.Get("Content-Type"), data)
+	if err != nil {
+		return nil, "", err
+	}
+	return data, mediaType, nil
+}
+
+// validateRemoteImage verifies both the declared Content-Type and the actual
+// bytes for remote fetches, preventing HTML/JSON/internal data from being
+// relayed and re-uploaded as an image attachment.
+func validateRemoteImage(contentType string, data []byte) (string, error) {
+	sniffed := sniffImageMediaType(data)
+	if !strings.HasPrefix(sniffed, "image/") || sniffed == "image/svg+xml" {
+		return "", fmt.Errorf("fetch image: response is not a supported image (%s)", sniffed)
+	}
+	declared := strings.TrimSpace(contentType)
+	if parsed, _, err := mime.ParseMediaType(declared); err == nil {
+		declared = parsed
+	}
+	declared = strings.ToLower(declared)
+	if declared != "" && declared != "application/octet-stream" {
+		if declared == "image/jpg" {
+			declared = "image/jpeg"
+		}
+		if !strings.HasPrefix(declared, "image/") || declared != sniffed {
+			return "", fmt.Errorf("fetch image: content-type %q does not match image bytes %q", declared, sniffed)
+		}
+	}
+	return sniffed, nil
+}
+
+func sniffImageMediaType(data []byte) string {
+	if len(data) >= 12 && string(data[0:4]) == "RIFF" && string(data[8:12]) == "WEBP" {
+		return "image/webp"
+	}
+	sniffed := strings.TrimSpace(strings.Split(http.DetectContentType(data), ";")[0])
+	return strings.ToLower(sniffed)
 }
 
 func normalizeMediaType(mediaType string, data []byte) string {

@@ -223,10 +223,13 @@ func TestKeyGateAuthAndLimits(t *testing.T) {
 		t.Fatal("named key should authenticate")
 	}
 
-	// Open mode: no credentials configured.
+	// No credentials configured: fail closed.
 	g3 := newKeyGate(config.Defaults())
-	if _, ok := g3.authenticate(req("")); !ok {
-		t.Fatal("open mode should accept empty bearer")
+	if _, ok := g3.authenticate(req("")); ok {
+		t.Fatal("unconfigured gateway must fail closed")
+	}
+	if g3.isAdmin(req("")) {
+		t.Fatal("unconfigured gateway must not grant admin")
 	}
 }
 
@@ -293,8 +296,8 @@ func TestServerSetAPIKeysValidation(t *testing.T) {
 	if len(got) != 1 || got[0].Name != "client" || got[0].Key != "secret" {
 		t.Fatalf("stored specs = %+v", got)
 	}
-	if len(cfg.APIKeys) != 1 || cfg.APIKeys[0].Name != "client" {
-		t.Fatalf("cfg.APIKeys not updated: %+v", cfg.APIKeys)
+	if specs := cfg.APIKeysSnapshot(); len(specs) != 1 || specs[0].Name != "client" {
+		t.Fatalf("cfg.APIKeys not updated: %+v", specs)
 	}
 }
 

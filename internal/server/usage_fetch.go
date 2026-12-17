@@ -17,6 +17,10 @@ const (
 	// A handful of tail events is enough: the terminal assistant event is
 	// followed at most by a message-delivered tool result / notification.
 	usageFetchEventLimit = 10
+	// usageFetchRetryDelay is a bounded pause between attempts so a commit
+	// race has time to settle without extending the total usage_fetch_timeout
+	// budget beyond 4s.
+	usageFetchRetryDelay = 200 * time.Millisecond
 )
 
 // fetchTurnUsage reads the committed assistant event from the app API when
@@ -48,9 +52,21 @@ func (s *Server) fetchTurnUsage(ctx context.Context, jwt, org, jamID, beforeCurs
 		if attempt == usageFetchAttempts {
 			break
 		}
+		timer := time.NewTimer(usageFetchRetryDelay)
+		select {
+		case <-fctx.Done():
+			timer.Stop()
+			lastErr = fctx.Err()
+			attempt = usageFetchAttempts // exit loop
+		case <-timer.C:
+		}
+	}
+	reqID := ""
+	if tr := traceFrom(ctx); tr != nil {
+		reqID = tr.getRequestID()
 	}
 	if lastErr != nil {
-		log.Printf("chat: usage fetch jam=%s: %v", jamID, lastErr)
+		log.Printf("chat: usage fetch jam=%s req=%s: %v", jamID, reqID, lastErr)
 	}
 	return nil
 }

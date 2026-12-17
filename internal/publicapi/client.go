@@ -42,6 +42,15 @@ func New(cfg *config.Config, apiKey string) *Client {
 	}
 }
 
+// CloseIdleConnections releases the client's cached transport connections so
+// evicted clients do not retain sockets.
+func (c *Client) CloseIdleConnections() {
+	if c == nil || c.http == nil {
+		return
+	}
+	c.http.CloseIdleConnections()
+}
+
 func (c *Client) do(ctx context.Context, method, path string, body any) (*http.Response, error) {
 	var rdr io.Reader
 	if body != nil {
@@ -216,28 +225,53 @@ type FileUploadTarget struct {
 
 // CreateUploadTargets declares files and returns presigned PUT targets in the
 // same order.
+//
+// Declare failures are classified so shared storage/API outages do not penalize
+// the Capy account: auth (401/403), rate limit (429) and definite client
+// rejections keep *StatusError; transport, 5xx, malformed JSON and target-count
+// mismatches become fileUploadError (StorageFailure).
 func (c *Client) CreateUploadTargets(ctx context.Context, specs []UploadFileSpec) ([]FileUploadTarget, error) {
 	if len(specs) == 0 {
 		return nil, fmt.Errorf("at least one file is required")
 	}
 	resp, err := c.do(ctx, http.MethodPost, "/files", map[string]any{"files": specs})
 	if err != nil {
-		return nil, err
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		// Do not wrap the transport error text: it includes the request URL.
+		return nil, newFileUploadError("declare request failed")
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, statusError("create upload targets", resp)
+		return nil, declareStatusError(resp)
 	}
 	defer resp.Body.Close()
 	var out struct {
 		Targets []FileUploadTarget `json:"targets"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return nil, fmt.Errorf("parse upload targets: %w", err)
+		return nil, newFileUploadError("invalid declare response")
 	}
 	if len(out.Targets) != len(specs) {
-		return nil, fmt.Errorf("upload targets: got %d, want %d", len(out.Targets), len(specs))
+		return nil, newFileUploadError(fmt.Sprintf("declare returned %d of %d targets", len(out.Targets), len(specs)))
 	}
 	return out.Targets, nil
+}
+
+func declareStatusError(resp *http.Response) error {
+	switch resp.StatusCode {
+	case http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden,
+		http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusConflict,
+		http.StatusRequestEntityTooLarge, http.StatusUnsupportedMediaType,
+		http.StatusUnprocessableEntity, http.StatusTooManyRequests:
+		// These are definite account-level or caller-level rejections: keep
+		// *StatusError so the pool can classify auth/rate-limit/client faults.
+		return statusError("create upload targets", resp)
+	default:
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 8<<10))
+		_ = resp.Body.Close()
+		return newFileUploadError(fmt.Sprintf("declare status %d", resp.StatusCode))
+	}
 }
 
 // UploadFile declares one file, PUTs its bytes to the presigned target with
@@ -257,9 +291,12 @@ func (c *Client) UploadFile(ctx context.Context, name, mediaType string, data []
 	}
 	t := targets[0]
 	if strings.TrimSpace(t.FileID) == "" || strings.TrimSpace(t.URL) == "" {
-		return MessageFile{}, fmt.Errorf("upload file: target missing fileId or url")
+		return MessageFile{}, newFileUploadError("upload target missing fileId or url")
 	}
-	if err := c.putFile(ctx, t.URL, mediaType, data); err != nil {
+	if u, err := url.Parse(strings.TrimSpace(t.URL)); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return MessageFile{}, newFileUploadError("invalid upload target url")
+	}
+	if err := c.putFile(ctx, strings.TrimSpace(t.URL), mediaType, data); err != nil {
 		return MessageFile{}, err
 	}
 	return MessageFile{FileID: t.FileID, Name: name}, nil

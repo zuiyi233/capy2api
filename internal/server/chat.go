@@ -65,6 +65,9 @@ type chatRequest struct {
 	// Resolved once in prepareChat.
 	turnMedia  []resolvedMedia
 	mediaCache map[string][]uploadedTurnFile
+	// streamingResponse is set by runStreamChat so the final usage backfill does
+	// not block the SSE terminal frame; the async cache collector handles it.
+	streamingResponse bool
 }
 
 // streamOptions are the subset of OpenAI stream_options we understand.
@@ -1101,6 +1104,10 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 	}
 	early := newEarlyStream(emit, emitReasoning)
 	early.terminalOnly = s.realtimeTerminalOnly(model)
+	if tr := traceFrom(ctx); tr != nil {
+		early.reqID = tr.getRequestID()
+	}
+	early.onDivergence = func(string) { s.streamDivergences.Add(1) }
 	emit = early.emitAuthoritative
 	res := sessionFrom(ctx)
 	instrSig, systemSig := "", ""
@@ -1180,16 +1187,19 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 		if tr := traceFrom(ctx); tr != nil {
 			tr.setStreamStats(st)
 		}
+		if st.OneBlock {
+			s.streamSingleBlocks.Add(1)
+		}
 		if st.ContentBytes > 0 || st.ReasoningBytes > 0 {
 			firstStr, lastStr := "0s", "0s"
 			if !st.FirstContent.IsZero() {
 				firstStr = st.FirstContent.Sub(start).Round(time.Millisecond).String()
 				lastStr = st.LastContent.Sub(start).Round(time.Millisecond).String()
 			}
-			log.Printf("chat: jam=%s stream stats (content_chunks=%d content_bytes=%d reasoning_chunks=%d reasoning_bytes=%d pub_bytes=%d rt_bytes=%d first_content=%s last_content=%s max_gap=%s reconnects=%d one_block=%v terminal_only=%v)",
-				jamID, st.ContentChunks, st.ContentBytes, st.ReasoningChunks, st.ReasoningBytes,
+			log.Printf("chat: jam=%s req=%s stream stats (content_chunks=%d content_bytes=%d reasoning_chunks=%d reasoning_bytes=%d pub_bytes=%d rt_bytes=%d first_content=%s last_content=%s max_gap=%s reconnects=%d divergences=%d one_block=%v terminal_only=%v)",
+				jamID, reqIDFromCtx(ctx), st.ContentChunks, st.ContentBytes, st.ReasoningChunks, st.ReasoningBytes,
 				st.PubBytes, st.RtBytes, firstStr, lastStr, st.MaxContentGap.Round(time.Millisecond),
-				st.PubReconnects, st.OneBlock, early.terminalOnly)
+				st.PubReconnects, st.Divergences, st.OneBlock, early.terminalOnly)
 		}
 	}()
 	defer func() {
@@ -1415,13 +1425,13 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 				// events; the next warm turn re-anchors before sending.
 				s.sess.markCursorResync(key)
 			}
-			if req != nil && req.usage.empty() {
+			if req != nil && req.usage.empty() && !req.streamingResponse {
 				if u := s.fetchTurnUsage(ctx, jwt, org, jamID, collectBefore, start); u != nil {
 					req.usage.add(u)
 				}
 			}
-			log.Printf("chat: jam=%s done via public SSE (cursor=%s sticky=%v setup=%s first_reason=%s first=%s total=%s rt_bytes=%d)",
-				jamID, cursor, sticky, setupDur.Round(time.Millisecond),
+			log.Printf("chat: jam=%s req=%s done via public SSE (cursor=%s sticky=%v setup=%s first_reason=%s first=%s total=%s rt_bytes=%d)",
+				jamID, reqIDFromCtx(ctx), cursor, sticky, setupDur.Round(time.Millisecond),
 				time.Duration(firstReasonNanos.Load()).Round(time.Millisecond),
 				time.Duration(firstEmitNanos.Load()).Round(time.Millisecond),
 				time.Since(start).Round(time.Millisecond), early.RealtimeBytes())
@@ -1708,18 +1718,76 @@ func publicStreamRetryable(ctx context.Context, err error) bool {
 	return true
 }
 
+const (
+	pubClientMax = 64
+	pubClientTTL = 30 * time.Minute
+)
+
 // publicClient returns the cached public API client for an org API key. The
 // client's transport pools connections; creating a new one per request forced
 // a fresh proxy CONNECT + TLS handshake (0.8-2.4s) before the first SSE byte.
+// The cache is bounded by size and idle TTL so removed/rotated account keys do
+// not retain transports or key strings forever.
 func (s *Server) publicClient(apiKey string) *publicapi.Client {
+	now := time.Now()
 	s.pubMu.Lock()
-	defer s.pubMu.Unlock()
-	if c, ok := s.pubClients[apiKey]; ok {
+	if s.pubClients == nil {
+		s.pubClients = map[string]*pubClientEntry{}
+	}
+	var evicted []*publicapi.Client
+	if e := s.pubClients[apiKey]; e != nil && now.Sub(e.lastUsed) <= pubClientTTL {
+		e.lastUsed = now
+		c := e.client
+		s.pubMu.Unlock()
 		return c
+	} else if e != nil {
+		delete(s.pubClients, apiKey)
+		evicted = append(evicted, e.client)
+	}
+	for k, e := range s.pubClients {
+		if now.Sub(e.lastUsed) > pubClientTTL {
+			delete(s.pubClients, k)
+			evicted = append(evicted, e.client)
+		}
+	}
+	for len(s.pubClients) >= pubClientMax {
+		var oldestKey string
+		var oldest *pubClientEntry
+		for k, e := range s.pubClients {
+			if oldest == nil || e.lastUsed.Before(oldest.lastUsed) {
+				oldestKey, oldest = k, e
+			}
+		}
+		if oldest == nil {
+			break
+		}
+		delete(s.pubClients, oldestKey)
+		evicted = append(evicted, oldest.client)
 	}
 	c := publicapi.New(s.cfg, apiKey)
-	s.pubClients[apiKey] = c
+	s.pubClients[apiKey] = &pubClientEntry{client: c, apiKey: apiKey, lastUsed: now}
+	s.pubMu.Unlock()
+	for _, old := range evicted {
+		old.CloseIdleConnections()
+	}
 	return c
+}
+
+// EvictPublicClient drops a cached public client when its account is removed
+// or its API key changes.
+func (s *Server) EvictPublicClient(apiKey string) {
+	if apiKey == "" {
+		return
+	}
+	s.pubMu.Lock()
+	e := s.pubClients[apiKey]
+	if e != nil {
+		delete(s.pubClients, apiKey)
+	}
+	s.pubMu.Unlock()
+	if e != nil {
+		e.client.CloseIdleConnections()
+	}
 }
 
 // streamViaPublic relays the thread's native SSE stream from the public API,
@@ -1839,8 +1907,8 @@ func (s *Server) streamViaPublic(ctx context.Context, apiKey, jamID, cursor stri
 				if len(live) > 0 {
 					live[0].notePublicReconnect()
 				}
-				log.Printf("chat: public SSE stream error (%v); reconnecting jam=%s attempt=%d/%d after=%s",
-					err, jamID, attempt, publicSSEMaxAttempts, lastID)
+				log.Printf("chat: public SSE stream error (%v); reconnecting jam=%s req=%s attempt=%d/%d after=%s",
+					err, jamID, reqIDFromCtx(ctx), attempt, publicSSEMaxAttempts, lastID)
 				timer := time.NewTimer(publicSSERetryBackoff)
 				select {
 				case <-ctx.Done():
@@ -2252,11 +2320,17 @@ func startSSEHeartbeat(w http.ResponseWriter, flusher http.Flusher, mu *sync.Mut
 					continue
 				}
 				mu.Lock()
-				_, _ = w.Write([]byte(": keepalive\n\n"))
-				if flusher != nil {
+				clear := beginWriteDeadline(w, sseWriteTimeout)
+				_, err := w.Write([]byte(": keepalive\n\n"))
+				if err == nil && flusher != nil {
 					flusher.Flush()
 				}
+				clear()
 				mu.Unlock()
+				if err != nil {
+					log.Printf("sse: heartbeat write failed: %v", err)
+					return
+				}
 			}
 		}
 	}()

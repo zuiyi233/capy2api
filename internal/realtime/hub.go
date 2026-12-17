@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"sync"
 	"time"
 
@@ -50,6 +51,7 @@ type Hub struct {
 	subscribed map[string]bool
 	pending    map[string]map[int]chan error
 	nextID     int
+	slowDrops  uint64
 	closed     bool
 	closedCh   chan struct{}
 }
@@ -265,6 +267,34 @@ func (h *Hub) handleSubscribed(scopes []string) {
 	}
 }
 
+// dropSlowSubscriber detaches a subscriber whose queue stayed full. Called
+// only from the single readLoop goroutine, so no concurrent dispatch can
+// enqueue after detachment.
+func (h *Hub) dropSlowSubscriber(sub *hubSub) {
+	h.mu.Lock()
+	removed := false
+	if m := h.subs[sub.jam]; m != nil {
+		if _, ok := m[sub.id]; ok {
+			delete(m, sub.id)
+			removed = true
+			if len(m) == 0 {
+				delete(h.subs, sub.jam)
+			}
+		}
+	}
+	if removed {
+		h.slowDrops++
+	}
+	h.mu.Unlock()
+	if removed {
+		log.Printf("realtime: dropping slow subscriber jam=%s id=%d", sub.jam, sub.id)
+		sub.markLost()
+	}
+}
+
+// dispatch delivers d to every subscriber without blocking the hub read loop.
+// A subscriber whose queue is full is dropped and marked lost; callers can
+// resubscribe/reconnect rather than stalling every other session on the socket.
 func (h *Hub) dispatch(d Delta) {
 	h.mu.Lock()
 	var targets []*hubSub
@@ -272,13 +302,19 @@ func (h *Hub) dispatch(d Delta) {
 		targets = append(targets, sub)
 	}
 	h.mu.Unlock()
+	var slow []*hubSub
 	for _, sub := range targets {
 		select {
 		case sub.ch <- d:
 		case <-sub.lost:
 		case <-h.closedCh:
 			return
+		default:
+			slow = append(slow, sub)
 		}
+	}
+	for _, sub := range slow {
+		h.dropSlowSubscriber(sub)
 	}
 }
 
@@ -318,8 +354,9 @@ func (h *Hub) connLost(c *Conn) {
 
 // HubStats is a point-in-time snapshot for status reporting.
 type HubStats struct {
-	Connected     bool `json:"connected"`
-	Subscriptions int  `json:"subscriptions"`
+	Connected     bool   `json:"connected"`
+	Subscriptions int    `json:"subscriptions"`
+	SlowDrops     uint64 `json:"slow_drops"`
 }
 
 // Stats reports whether the hub currently holds a socket and how many jam
@@ -331,7 +368,7 @@ func (h *Hub) Stats() HubStats {
 	for _, m := range h.subs {
 		n += len(m)
 	}
-	return HubStats{Connected: h.conn != nil, Subscriptions: n}
+	return HubStats{Connected: h.conn != nil, Subscriptions: n, SlowDrops: h.slowDrops}
 }
 
 // Close shuts the hub and its socket, failing all active subscriptions.

@@ -140,7 +140,7 @@ func TestUploadTurnMediaDeclaresAndPutsBytes(t *testing.T) {
 
 	cfg := config.Defaults()
 	cfg.API.Base = srv.URL
-	s := &Server{cfg: cfg, pubClients: map[string]*publicapi.Client{}}
+	s := &Server{cfg: cfg}
 	files, err := s.uploadTurnMedia(context.Background(), "capy_test", []resolvedMedia{{
 		Filename: "cat.png", MediaType: "image/png", Data: tinyPNG,
 	}})

@@ -1,17 +1,61 @@
 package server
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"math"
 	"net/http"
 	"strings"
 )
 
+// metricsAccountLabel returns a stable, non-reversible label for an account UID
+// in metrics and unprivileged status responses.
+func metricsAccountLabel(uid string) string {
+	if uid == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(uid))
+	return fmt.Sprintf("acct-%x", sum[:6])
+}
+
 func (s *Server) statusSnapshot() map[string]any {
+	return s.buildStatusSnapshot(false)
+}
+
+// adminStatusSnapshot is the /status payload: same operational counters as
+// the panel overview, but account identifiers and profile fields are redacted.
+func (s *Server) adminStatusSnapshot() map[string]any {
+	return s.buildStatusSnapshot(true)
+}
+
+func (s *Server) buildStatusSnapshot(redact bool) map[string]any {
 	healthy, online, known := s.pool.DeviceCounts()
 	keysInfo := s.keys.stats()
+	accounts := s.pool.Snap()
+	if redact {
+		for i := range accounts {
+			accounts[i].UID = metricsAccountLabel(accounts[i].UID)
+			accounts[i].Email = ""
+			accounts[i].Name = ""
+			accounts[i].Org = ""
+		}
+	}
+	hubs := s.realtimeHubStats()
+	if redact {
+		masked := make(map[string]any, len(hubs))
+		for uid, st := range hubs {
+			masked[metricsAccountLabel(uid)] = st
+		}
+		hubsAny := masked
+		out := s.baseStatusSnapshot(healthy, online, known, accounts, keysInfo, hubsAny, redact)
+		return out
+	}
+	return s.baseStatusSnapshot(healthy, online, known, accounts, keysInfo, hubs, redact)
+}
+
+func (s *Server) baseStatusSnapshot(healthy, online, known int, accounts any, keysInfo []KeyInfo, hubs any, redact bool) map[string]any {
 	out := map[string]any{
-		"accounts": s.pool.Snap(),
+		"accounts": accounts,
 		"pool": map[string]any{
 			"loaded":        s.pool.Count(),
 			"healthy":       healthy,
@@ -23,11 +67,26 @@ func (s *Server) statusSnapshot() map[string]any {
 		"cache":                s.cacheStatsSnapshot(),
 		"cache_generation":     s.promptGeneration(),
 		"system_change_action": s.systemChangeAction(),
-		"realtime_hubs":        s.realtimeHubStats(),
+		"realtime_hubs":        hubs,
 		"prewarm_jams_ready":   s.prewarmReadyCount(),
 		"models":               s.models.status(),
 		"keys":                 keysInfo,
 		"rotations_total":      s.rotations.Load(),
+		"stream_diagnostics": map[string]any{
+			"divergences_total":  s.streamDivergences.Load(),
+			"single_block_turns": s.streamSingleBlocks.Load(),
+		},
+	}
+	if redact {
+		if models, ok := out["models"].(map[string]any); ok {
+			if acc, ok := models["accounts"].(map[string]any); ok {
+				masked := make(map[string]any, len(acc))
+				for uid, v := range acc {
+					masked[metricsAccountLabel(uid)] = v
+				}
+				models["accounts"] = masked
+			}
+		}
 	}
 	if s.tunnels != nil {
 		out["tunnel"] = s.tunnels.Stats()
@@ -69,6 +128,7 @@ func (s *Server) statusSnapshot() map[string]any {
 			"first_content_p95_ms":  snap.FirstContentP95,
 			"first_content_samples": snap.FirstContentSamples,
 			"by_key":                snap.ByKey,
+			"by_model":              snap.ByModel,
 		}
 	}
 	return out
@@ -111,19 +171,20 @@ func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// handleStatus returns the extended admin snapshot.
+// handleStatus returns the extended admin snapshot. Only the legacy master key
+// may read it; named inference keys get 401.
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
-	if !s.authorize(r) {
-		writeErr(w, http.StatusUnauthorized, "invalid_api_key", "invalid api key")
+	if !s.keys.isAdmin(r) {
+		writeErr(w, http.StatusUnauthorized, "invalid_api_key", "invalid admin api key")
 		return
 	}
-	writeJSON(w, http.StatusOK, s.statusSnapshot())
+	writeJSON(w, http.StatusOK, s.adminStatusSnapshot())
 }
 
-// handleMetrics renders Prometheus text metrics for scraping.
+// handleMetrics renders Prometheus text metrics for scraping. Admin key only.
 func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
-	if !s.authorize(r) {
-		writeErr(w, http.StatusUnauthorized, "invalid_api_key", "invalid api key")
+	if !s.keys.isAdmin(r) {
+		writeErr(w, http.StatusUnauthorized, "invalid_api_key", "invalid admin api key")
 		return
 	}
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
@@ -180,14 +241,19 @@ func (s *Server) renderMetrics() string {
 	hubs := s.realtimeHubStats()
 	onlineHubs := 0
 	subs := 0
+	var slowDrops uint64
 	for _, h := range hubs {
 		if h.Connected {
 			onlineHubs++
 		}
 		subs += h.Subscriptions
+		slowDrops += h.SlowDrops
 	}
 	gauge("capy2api_realtime_hubs_connected", "Persistent realtime sockets online.", float64(onlineHubs))
 	gauge("capy2api_realtime_subscriptions", "Active realtime jam subscriptions.", float64(subs))
+	counter("capy2api_realtime_slow_subscriber_drops_total", "Slow realtime subscribers dropped instead of blocking the hub.", slowDrops)
+	counter("capy2api_stream_divergences_total", "Stream prefix divergences between realtime and public SSE.", s.streamDivergences.Load())
+	counter("capy2api_stream_single_block_turns_total", "Streaming turns whose visible content arrived as one block.", s.streamSingleBlocks.Load())
 	gauge("capy2api_prewarm_jams_ready", "Prewarmed blank jams ready to consume.", float64(s.prewarmReadyCount()))
 
 	if s.tunnels != nil {
@@ -197,15 +263,16 @@ func (s *Server) renderMetrics() string {
 	}
 
 	for _, a := range snap {
-		fmt.Fprintf(&b, "capy2api_account_in_flight{uid=%q} %d\n", a.UID, a.InFlight)
-		fmt.Fprintf(&b, "capy2api_account_fails{uid=%q} %d\n", a.UID, a.Fails)
-		fmt.Fprintf(&b, "capy2api_account_healthy{uid=%q} %d\n", a.UID, boolInt(a.Healthy))
-		fmt.Fprintf(&b, "capy2api_account_p50_ms{uid=%q} %g\n", a.UID, a.P50Ms)
-		fmt.Fprintf(&b, "capy2api_account_p95_ms{uid=%q} %g\n", a.UID, a.P95Ms)
-		fmt.Fprintf(&b, "capy2api_account_ttft_p50_ms{uid=%q} %g\n", a.UID, a.TTFTP50Ms)
-		fmt.Fprintf(&b, "capy2api_account_ttft_p95_ms{uid=%q} %g\n", a.UID, a.TTFTP95Ms)
-		fmt.Fprintf(&b, "capy2api_account_success_rate{uid=%q} %g\n", a.UID, a.SuccessRate)
-		fmt.Fprintf(&b, "capy2api_account_requests_total{uid=%q} %d\n", a.UID, a.Requests)
+		uid := metricsAccountLabel(a.UID)
+		fmt.Fprintf(&b, "capy2api_account_in_flight{uid=%q} %d\n", uid, a.InFlight)
+		fmt.Fprintf(&b, "capy2api_account_fails{uid=%q} %d\n", uid, a.Fails)
+		fmt.Fprintf(&b, "capy2api_account_healthy{uid=%q} %d\n", uid, boolInt(a.Healthy))
+		fmt.Fprintf(&b, "capy2api_account_p50_ms{uid=%q} %g\n", uid, a.P50Ms)
+		fmt.Fprintf(&b, "capy2api_account_p95_ms{uid=%q} %g\n", uid, a.P95Ms)
+		fmt.Fprintf(&b, "capy2api_account_ttft_p50_ms{uid=%q} %g\n", uid, a.TTFTP50Ms)
+		fmt.Fprintf(&b, "capy2api_account_ttft_p95_ms{uid=%q} %g\n", uid, a.TTFTP95Ms)
+		fmt.Fprintf(&b, "capy2api_account_success_rate{uid=%q} %g\n", uid, a.SuccessRate)
+		fmt.Fprintf(&b, "capy2api_account_requests_total{uid=%q} %d\n", uid, a.Requests)
 	}
 
 	for _, k := range s.keys.stats() {
@@ -233,6 +300,11 @@ func (s *Server) renderMetrics() string {
 		gauge("capy2api_ttfb_p95_ms", "Time to first byte p95.", rs.TTFP95Ms)
 		gauge("capy2api_ttft_p50_ms", "Time to first model output token p50.", rs.TTFTP50Ms)
 		gauge("capy2api_ttft_p95_ms", "Time to first model output token p95.", rs.TTFTP95Ms)
+		for model, ms := range rs.ByModel {
+			fmt.Fprintf(&b, "capy2api_model_requests_total{model=%q} %d\n", model, ms.Requests)
+			fmt.Fprintf(&b, "capy2api_model_ttft_p50_ms{model=%q} %g\n", model, ms.TTFTP50Ms)
+			fmt.Fprintf(&b, "capy2api_model_ttft_p95_ms{model=%q} %g\n", model, ms.TTFTP95Ms)
+		}
 		gauge("capy2api_request_cache_hit_rate", "Recent requests cache hit rate.", rs.CacheHitRate)
 		gauge("capy2api_request_context_used_avg", "Recent requests average context tokens.", rs.ContextUsedAvg)
 	}

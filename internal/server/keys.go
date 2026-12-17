@@ -112,7 +112,7 @@ type keyGate struct {
 
 func newKeyGate(cfg *config.Config) *keyGate {
 	g := &keyGate{legacy: cfg.APIKey}
-	g.rebuild(cfg.APIKeys)
+	g.rebuild(cfg.APIKeysSnapshot())
 	return g
 }
 
@@ -175,7 +175,18 @@ func (g *keyGate) authenticate(r *http.Request) (*keyIdentity, bool) {
 		// empty bearer is rejected rather than treated as open access.
 		return nil, false
 	}
-	return &keyIdentity{name: "open"}, true
+	// Fail closed: no credentials configured means no one is authenticated.
+	return nil, false
+}
+
+// isAdmin reports whether the request carries the legacy master key. Named
+// API keys may call the inference surface but must never read internal status
+// or metrics.
+func (g *keyGate) isAdmin(r *http.Request) bool {
+	if g == nil || g.legacy == "" {
+		return false
+	}
+	return secureEqual(bearerToken(r), g.legacy)
 }
 
 func toModelSet(models []string) map[string]bool {
@@ -290,9 +301,10 @@ func (s *Server) SetAPIKeys(specs []config.APIKeySpec) error {
 		}
 		names[sp.Name] = true
 		keys[sp.Key] = true
+		sp.Models = append([]string(nil), sp.Models...)
 		clean = append(clean, sp)
 	}
+	s.cfg.SetAPIKeys(clean)
 	s.keys.rebuild(clean)
-	s.cfg.APIKeys = clean
 	return nil
 }

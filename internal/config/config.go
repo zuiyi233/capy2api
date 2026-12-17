@@ -12,13 +12,23 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
 // Config is the on-disk configuration surface.
+//
+// mu guards the mutable runtime fields (models policy and named API keys) and
+// serializes Save against them. It is unexported so encoding/json and callers
+// doing struct copies never see it; use ModelsSnapshot / SetModels /
+// APIKeysSnapshot / SetAPIKeys instead of touching those fields concurrently.
 type Config struct {
+	mu     sync.RWMutex
+	saveMu sync.Mutex
+
 	Listen  string `json:"listen"`
 	APIKey  string `json:"api_key"`
 	AuthDir string `json:"auth_dir"`
@@ -275,6 +285,75 @@ type APIKeySpec struct {
 	Disabled      bool     `json:"disabled,omitempty"`
 }
 
+// ModelsConfig is an immutable-by-convention snapshot of the model policy.
+type ModelsConfig struct {
+	AdsOnly      bool
+	Allow        []string
+	Hidden       []string
+	AllowUnknown bool
+}
+
+// ModelsSnapshot returns a copy safe to read without holding the config lock.
+func (c *Config) ModelsSnapshot() ModelsConfig {
+	if c == nil {
+		return ModelsConfig{}
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return ModelsConfig{
+		AdsOnly:      c.Models.AdsOnly,
+		Allow:        append([]string(nil), c.Models.Allow...),
+		Hidden:       append([]string(nil), c.Models.Hidden...),
+		AllowUnknown: c.Models.AllowUnknown,
+	}
+}
+
+// SetModels replaces the model policy atomically under the config lock.
+func (c *Config) SetModels(m ModelsConfig) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.Models.AdsOnly = m.AdsOnly
+	c.Models.Allow = append([]string(nil), m.Allow...)
+	c.Models.Hidden = append([]string(nil), m.Hidden...)
+	c.Models.AllowUnknown = m.AllowUnknown
+	c.mu.Unlock()
+}
+
+// APIKeysSnapshot returns a deep copy of the named API keys.
+func (c *Config) APIKeysSnapshot() []APIKeySpec {
+	if c == nil {
+		return nil
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return cloneAPIKeys(c.APIKeys)
+}
+
+// SetAPIKeys replaces the named API key list under the config lock.
+func (c *Config) SetAPIKeys(specs []APIKeySpec) {
+	if c == nil {
+		return
+	}
+	clean := cloneAPIKeys(specs)
+	c.mu.Lock()
+	c.APIKeys = clean
+	c.mu.Unlock()
+}
+
+func cloneAPIKeys(specs []APIKeySpec) []APIKeySpec {
+	if specs == nil {
+		return nil
+	}
+	out := make([]APIKeySpec, len(specs))
+	for i, sp := range specs {
+		sp.Models = append([]string(nil), sp.Models...)
+		out[i] = sp
+	}
+	return out
+}
+
 // Defaults returns a config populated with values confirmed against the real
 // Capy desktop client (v0.10.0).
 func Defaults() *Config {
@@ -389,21 +468,112 @@ func Load(path string) (*Config, bool, error) {
 	return c, false, nil
 }
 
-// Save writes the config back to path.
+// Save writes the config back to path atomically.
 //
-// Exported so the panel can persist model-policy changes without a restart.
-// The write is direct rather than tmp+rename because the file is small and a
-// torn write only costs a rebuild from defaults; the auth directory, where a
-// torn write would cost an account, uses the atomic path in internal/store.
+// The snapshot is marshaled under the read lock so a concurrent SetModels /
+// SetAPIKeys cannot produce a torn document. The file is written to a sibling
+// temporary file, fsynced, chmodded 0600, ownership-matched to any existing
+// file when possible, and renamed into place.
 func (c *Config) Save(path string) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
+	if path == "" {
+		return fmt.Errorf("config path is empty")
 	}
+	if c != nil {
+		c.saveMu.Lock()
+		defer c.saveMu.Unlock()
+	}
+	c.mu.RLock()
 	b, err := json.MarshalIndent(c, "", "  ")
+	c.mu.RUnlock()
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, b, 0o600)
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	prevInfo, prevErr := os.Stat(path)
+	tmp, err := os.CreateTemp(dir, ".config-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		cleanup()
+		return err
+	}
+	if prevErr == nil {
+		preserveOwnership(tmpName, prevInfo)
+	}
+	if _, err := tmp.Write(b); err != nil {
+		cleanup()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		cleanup()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	// Best effort: make the rename durable too. Windows cannot open a
+	// directory for sync, so failure here is ignored.
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
+	return nil
+}
+
+// preserveOwnership copies uid/gid from the existing file when the platform
+// exposes them. Best effort: on Windows the lookup finds no fields and on
+// unprivileged chown failures are ignored; permissions are always 0600.
+func preserveOwnership(tmpPath string, info os.FileInfo) {
+	if info == nil {
+		return
+	}
+	v := reflect.ValueOf(info.Sys())
+	if v.Kind() == reflect.Pointer {
+		if v.IsNil() {
+			return
+		}
+		v = v.Elem()
+	}
+	if v.Kind() != reflect.Struct {
+		return
+	}
+	uidField, gidField := v.FieldByName("Uid"), v.FieldByName("Gid")
+	if !uidField.IsValid() || !gidField.IsValid() {
+		return
+	}
+	uid, ok1 := uintField(uidField)
+	gid, ok2 := uintField(gidField)
+	if !ok1 || !ok2 {
+		return
+	}
+	_ = os.Chown(tmpPath, int(uid), int(gid))
+}
+
+func uintField(v reflect.Value) (uint64, bool) {
+	switch v.Kind() {
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		return v.Uint(), true
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		if v.Int() < 0 {
+			return 0, false
+		}
+		return uint64(v.Int()), true
+	}
+	return 0, false
 }
 
 // applyEnv overrides file config with CAPY2API_* env vars when set.

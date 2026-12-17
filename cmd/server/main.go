@@ -97,20 +97,21 @@ func main() {
 		saveCfg = func(c *config.Config) error { return c.Save(abs) }
 	}
 	panelUI := panel.New(panel.Deps{
-		Tunnels:    tunnels,
-		Logs:       logRing,
-		RequestLog: reqLog,
-		APIKey:     cfg.APIKey,
-		Keys:       srv,
-		Status:     srv,
-		Models:     srv,
-		Store:      st,
-		Pool:       p,
-		Auth:       authMgr,
-		Client:     client,
-		Cfg:        cfg,
-		ConfigPath: abs,
-		SaveConfig: saveCfg,
+		Tunnels:     tunnels,
+		Logs:        logRing,
+		RequestLog:  reqLog,
+		APIKey:      cfg.APIKey,
+		Keys:        srv,
+		Status:      srv,
+		Models:      srv,
+		Store:       st,
+		Pool:        p,
+		Auth:        authMgr,
+		Client:      client,
+		Cfg:         cfg,
+		ConfigPath:  abs,
+		SaveConfig:  saveCfg,
+		ClientCache: srv,
 	})
 
 	mux := http.NewServeMux()

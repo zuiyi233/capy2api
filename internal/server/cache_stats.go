@@ -294,7 +294,7 @@ func (s *Server) collectTurnCache(acc *store.Account, jwt, org, jamID, key, reqI
 		}
 		cu, cuErr := s.client.GetContextUsage(ctx, jwt, org, jamID)
 		if usage == nil && cuErr != nil {
-			s.recordCacheCollectorError(fmt.Errorf("cache metrics: events=%v context=%v", evErr, cuErr))
+			s.recordCacheCollectorError(fmt.Errorf("cache metrics req=%s: events=%v context=%v", reqID, evErr, cuErr))
 			return
 		}
 		outcome := s.recordCacheObs(uid, fresh, usage, cu, idleGapMs)

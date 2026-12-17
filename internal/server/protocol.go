@@ -267,11 +267,27 @@ type chatStreamSink interface {
 
 // sseStream serialises SSE frames with a shared write mutex and idle timestamp
 // so the heartbeat goroutine and the request goroutine never interleave bytes.
+const sseWriteTimeout = 30 * time.Second
+
+// beginWriteDeadline arms a per-write deadline so a stalled client socket
+// cannot block the turn (and the realtime hub) indefinitely. It returns a
+// cleanup that clears the deadline; unsupported writers (e.g. httptest
+// ResponseRecorder) are a no-op.
+func beginWriteDeadline(w http.ResponseWriter, d time.Duration) func() {
+	rc := http.NewResponseController(w)
+	if err := rc.SetWriteDeadline(time.Now().Add(d)); err != nil {
+		return func() {}
+	}
+	return func() { _ = rc.SetWriteDeadline(time.Time{}) }
+}
+
 type sseStream struct {
 	w        http.ResponseWriter
 	flusher  http.Flusher
 	mu       sync.Mutex
 	lastData atomic.Int64
+	writeErr error
+	reqID    string
 }
 
 func newSSEStream(w http.ResponseWriter) *sseStream {
@@ -306,11 +322,7 @@ func (e *sseStream) send(event string, v any) {
 	frame.Write(b)
 	frame.WriteString("\n\n")
 	e.mu.Lock()
-	_, _ = e.w.Write(frame.Bytes())
-	if f, ok := e.w.(http.Flusher); ok {
-		f.Flush()
-	}
-	e.lastData.Store(time.Now().UnixNano())
+	e.writeFrameLocked(frame.Bytes())
 	e.mu.Unlock()
 }
 
@@ -322,18 +334,54 @@ func (e *sseStream) sendRaw(payload string) {
 	frame.WriteString(payload)
 	frame.WriteString("\n\n")
 	e.mu.Lock()
-	_, _ = e.w.Write(frame.Bytes())
-	if f, ok := e.w.(http.Flusher); ok {
-		f.Flush()
+	e.writeFrameLocked(frame.Bytes())
+	e.mu.Unlock()
+}
+
+// writeFrameLocked writes and flushes one frame with a write deadline. A slow
+// or dead client records the first error and stops further writes.
+func (e *sseStream) writeFrameLocked(b []byte) {
+	if e.writeErr != nil {
+		return
+	}
+	rc := http.NewResponseController(e.w)
+	deadlineSet := rc.SetWriteDeadline(time.Now().Add(sseWriteTimeout)) == nil
+	_, err := e.w.Write(b)
+	if err == nil {
+		if ferr := rc.Flush(); ferr != nil {
+			if errors.Is(ferr, http.ErrNotSupported) {
+				if e.flusher != nil {
+					e.flusher.Flush()
+				}
+			} else {
+				err = ferr
+			}
+		}
+	}
+	if deadlineSet {
+		_ = rc.SetWriteDeadline(time.Time{})
 	}
 	e.lastData.Store(time.Now().UnixNano())
-	e.mu.Unlock()
+	if err != nil {
+		e.writeErr = err
+		log.Printf("sse: write failed req=%s: %v", e.reqID, err)
+	}
+}
+
+func (e *sseStream) Err() error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.writeErr
 }
 
 // runStreamChat drives one streaming turn and feeds the protocol sink. It owns
 // headers, heartbeat, reasoning-only fallback and in-stream error reporting.
 func (s *Server) runStreamChat(w http.ResponseWriter, r *http.Request, req *chatRequest, model, key string, newSink func(*sseStream) chatStreamSink) {
+	if req != nil {
+		req.streamingResponse = true
+	}
 	st := newSSEStream(w)
+	st.reqID = reqIDFromCtx(r.Context())
 	st.begin()
 	stopHB := startSSEHeartbeat(w, st.flusher, &st.mu, &st.lastData, s.cfg.Server.HeartbeatInterval.Std())
 	defer stopHB()
@@ -348,6 +396,9 @@ func (s *Server) runStreamChat(w http.ResponseWriter, r *http.Request, req *chat
 	toolCalls := 0
 	_, exErr := s.runWithRotation(r.Context(), key, req, model, turnHandlers{
 		text: func(text string) error {
+			if err := st.Err(); err != nil {
+				return err
+			}
 			emitted++
 			if tr := traceFrom(r.Context()); tr != nil {
 				tr.markFirstContent()
@@ -355,6 +406,9 @@ func (s *Server) runStreamChat(w http.ResponseWriter, r *http.Request, req *chat
 			return sink.Content(text)
 		},
 		reasoning: func(text string) error {
+			if err := st.Err(); err != nil {
+				return err
+			}
 			if tr := traceFrom(r.Context()); tr != nil {
 				tr.markFirstReasoning()
 			}
@@ -362,6 +416,9 @@ func (s *Server) runStreamChat(w http.ResponseWriter, r *http.Request, req *chat
 			return sink.Reasoning(text)
 		},
 		tools: func(calls []openAIToolCall) error {
+			if err := st.Err(); err != nil {
+				return err
+			}
 			if tr := traceFrom(r.Context()); tr != nil {
 				tr.markFirstContent()
 			}
@@ -382,7 +439,7 @@ func (s *Server) runStreamChat(w http.ResponseWriter, r *http.Request, req *chat
 		exErr = nil
 	}
 	if exErr != nil {
-		log.Printf("chat stream: jam exchange failed (key=%q model=%q): %v", key, model, exErr)
+		log.Printf("chat stream: jam exchange failed (key=%q model=%q req=%s): %v", key, model, reqIDFromCtx(r.Context()), exErr)
 	}
 	if exErr != nil || (emitted == 0 && toolCalls == 0) {
 		code, msg := streamErrorInfo(exErr)

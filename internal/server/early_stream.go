@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log"
 	"strings"
 	"sync"
@@ -24,6 +25,9 @@ import (
 // gaps.
 type earlyStream struct {
 	terminalOnly    bool
+	reqID           string
+	onDivergence    func(source string)
+	divergences     int
 	progress        atomic.Uint64
 	watch           atomic.Pointer[stallGuard]
 	mu              sync.Mutex
@@ -60,6 +64,7 @@ type earlyStreamStats struct {
 	LastContent     time.Time
 	MaxContentGap   time.Duration
 	OneBlock        bool
+	Divergences     int
 }
 
 func newEarlyStream(emit func(string) error, reasoning func(string) error) *earlyStream {
@@ -106,13 +111,13 @@ func (e *earlyStream) appendLocked(source, chunk string) {
 	avail := len(delivered) - *offset
 	if avail < 0 {
 		*stopped = true
-		log.Printf("chat: %s stream offset %d beyond delivered %d", source, *offset, len(delivered))
+		e.noteDivergenceLocked(source, fmt.Sprintf("offset %d beyond delivered %d", *offset, len(delivered)))
 		return
 	}
 	n := min(len(chunk), avail)
 	if chunk[:n] != delivered[*offset:*offset+n] {
 		*stopped = true
-		log.Printf("chat: %s stream diverged at offset %d", source, *offset)
+		e.noteDivergenceLocked(source, fmt.Sprintf("diverged at offset %d", *offset))
 		return
 	}
 	*offset += len(chunk)
@@ -123,6 +128,17 @@ func (e *earlyStream) emitRealtime(chunk string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.appendLocked("rt", chunk)
+}
+
+// noteDivergenceLocked records that one source disagreed with bytes already
+// sent to the client. The client-visible prefix cannot be rolled back, so the
+// disagreeing source is stopped and the event is counted/traced for diagnosis.
+func (e *earlyStream) noteDivergenceLocked(source, detail string) {
+	e.divergences++
+	log.Printf("chat: %s stream %s (req=%s)", source, detail, e.reqID)
+	if e.onDivergence != nil {
+		e.onDivergence(source)
+	}
 }
 
 // emitReasoning forwards thinking tokens from the realtime stream. Only the
@@ -205,6 +221,7 @@ func (e *earlyStream) stats() earlyStreamStats {
 		LastContent:     e.lastContent,
 		MaxContentGap:   e.maxContentGap,
 		OneBlock:        e.contentBytes > 0 && e.contentChunks == 1,
+		Divergences:     e.divergences,
 	}
 }
 
@@ -287,7 +304,7 @@ func (s *Server) runRealtimeEarly(ctx context.Context, acc *store.Account, jwt s
 		cancel()
 		if err != nil {
 			if ctx.Err() == nil {
-				log.Printf("chat: realtime hub subscribe jam=%s: %v", jamID, err)
+				log.Printf("chat: realtime hub subscribe jam=%s req=%s: %v", jamID, reqIDFromCtx(ctx), err)
 			}
 			return
 		}
@@ -302,7 +319,7 @@ func (s *Server) runRealtimeEarly(ctx context.Context, acc *store.Account, jwt s
 				}
 			case <-sub.Lost():
 				if ctx.Err() == nil {
-					log.Printf("chat: realtime hub subscription lost jam=%s", jamID)
+					log.Printf("chat: realtime hub subscription lost jam=%s req=%s", jamID, reqIDFromCtx(ctx))
 				}
 				return
 			case <-ctx.Done():
@@ -314,7 +331,7 @@ func (s *Server) runRealtimeEarly(ctx context.Context, acc *store.Account, jwt s
 	conn, err := realtime.Dial(ctx, s.cfg.Realtime.URL, jwt)
 	if err != nil {
 		if ctx.Err() == nil {
-			log.Printf("chat: realtime unavailable (%v); using public SSE only", err)
+			log.Printf("chat: realtime unavailable (%v); req=%s using public SSE only", err, reqIDFromCtx(ctx))
 		}
 		return
 	}
@@ -331,7 +348,7 @@ func (s *Server) runRealtimeEarly(ctx context.Context, acc *store.Account, jwt s
 	cancel()
 	if err != nil {
 		if ctx.Err() == nil {
-			log.Printf("chat: realtime subscribe jam=%s: %v", jamID, err)
+			log.Printf("chat: realtime subscribe jam=%s req=%s: %v", jamID, reqIDFromCtx(ctx), err)
 		}
 		return
 	}
@@ -341,6 +358,6 @@ func (s *Server) runRealtimeEarly(ctx context.Context, acc *store.Account, jwt s
 		return feedRealtimeDelta(ctx, early, tracker, d)
 	})
 	if err != nil && ctx.Err() == nil {
-		log.Printf("chat: realtime watch jam=%s: %v", jamID, err)
+		log.Printf("chat: realtime watch jam=%s req=%s: %v", jamID, reqIDFromCtx(ctx), err)
 	}
 }

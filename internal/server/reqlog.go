@@ -23,31 +23,32 @@ type traceKey struct{}
 type trace struct {
 	mu sync.Mutex
 
-	model            string
-	stream           bool
-	hadTools         bool
-	account          string
-	attempts         int
-	errorCode        string
-	keyName          string
-	sessionSrc       string
-	jamID            string
-	sticky           bool
-	promptChars      int
-	instrChanged     bool
-	sysChanged       bool
-	firstToken       time.Time
-	firstFrame       time.Time
-	firstReasoning   time.Time
-	firstContent     time.Time
-	lastContent      time.Time
-	contentChunks    int
-	reasoningChunks  int
-	streamGapMs      int64
-	streamReconnects int
-	streamOneBlock   bool
-	requestID        string
-	idleGapMs        int64
+	model             string
+	stream            bool
+	hadTools          bool
+	account           string
+	attempts          int
+	errorCode         string
+	keyName           string
+	sessionSrc        string
+	jamID             string
+	sticky            bool
+	promptChars       int
+	instrChanged      bool
+	sysChanged        bool
+	firstToken        time.Time
+	firstFrame        time.Time
+	firstReasoning    time.Time
+	firstContent      time.Time
+	lastContent       time.Time
+	contentChunks     int
+	reasoningChunks   int
+	streamGapMs       int64
+	streamReconnects  int
+	streamOneBlock    bool
+	streamDivergences int
+	requestID         string
+	idleGapMs         int64
 }
 
 func (t *trace) setRequestID(id string) {
@@ -119,6 +120,7 @@ func (t *trace) setStreamStats(st earlyStreamStats) {
 	t.streamGapMs = st.MaxContentGap.Milliseconds()
 	t.streamReconnects = st.PubReconnects
 	t.streamOneBlock = st.OneBlock
+	t.streamDivergences = st.Divergences
 	t.mu.Unlock()
 }
 
@@ -188,6 +190,13 @@ func traceFrom(ctx context.Context) *trace {
 	return t
 }
 
+func reqIDFromCtx(ctx context.Context) string {
+	if t := traceFrom(ctx); t != nil {
+		return t.getRequestID()
+	}
+	return ""
+}
+
 // noteAccount records which account answered and how many were tried, for the
 // request log. A nil trace is fine: tracing must never be load-bearing.
 func noteAccount(ctx context.Context, uid string, attempts int) {
@@ -208,6 +217,8 @@ type statusWriter struct {
 	bytes     int
 	firstByte time.Time
 }
+
+func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 
 func (w *statusWriter) WriteHeader(code int) {
 	if w.status == 0 {
@@ -283,6 +294,7 @@ func (s *Server) recordChatRequest(next http.HandlerFunc) http.HandlerFunc {
 				StreamGapMs:        t.streamGapMs,
 				StreamReconnects:   t.streamReconnects,
 				StreamOneBlock:     t.streamOneBlock,
+				StreamDivergences:  t.streamDivergences,
 			}
 			t.mu.Unlock()
 

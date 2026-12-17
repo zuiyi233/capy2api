@@ -130,12 +130,13 @@ type Event struct {
 	// client, when the last content chunk arrived, the largest gap between
 	// content chunks, public-SSE reconnects, and whether all content arrived
 	// as one block (no visible incremental stream).
-	ContentChunks    int   `json:"content_chunks,omitempty"`
-	ReasoningChunks  int   `json:"reasoning_chunks,omitempty"`
-	LastContentMs    int64 `json:"last_content_ms,omitempty"`
-	StreamGapMs      int64 `json:"stream_gap_ms,omitempty"`
-	StreamReconnects int   `json:"stream_reconnects,omitempty"`
-	StreamOneBlock   bool  `json:"stream_one_block,omitempty"`
+	ContentChunks     int   `json:"content_chunks,omitempty"`
+	ReasoningChunks   int   `json:"reasoning_chunks,omitempty"`
+	LastContentMs     int64 `json:"last_content_ms,omitempty"`
+	StreamGapMs       int64 `json:"stream_gap_ms,omitempty"`
+	StreamReconnects  int   `json:"stream_reconnects,omitempty"`
+	StreamOneBlock    bool  `json:"stream_one_block,omitempty"`
+	StreamDivergences int   `json:"stream_divergences,omitempty"`
 	// Attempts counts how many accounts were tried before this one answered.
 	Attempts int `json:"attempts,omitempty"`
 
@@ -186,6 +187,18 @@ type KeyStats struct {
 	AvgDurationMs float64 `json:"avg_duration_ms"`
 }
 
+// ModelStats aggregates recent requests and TTFT percentiles per model.
+type ModelStats struct {
+	Requests      int64   `json:"requests"`
+	Succeeded     int64   `json:"succeeded"`
+	Failed        int64   `json:"failed"`
+	SuccessRate   float64 `json:"success_rate"`
+	AvgDurationMs float64 `json:"avg_duration_ms"`
+	TTFTSamples   int     `json:"ttft_samples"`
+	TTFTP50Ms     float64 `json:"ttft_p50_ms"`
+	TTFTP95Ms     float64 `json:"ttft_p95_ms"`
+}
+
 type keyAccum struct {
 	requests int64
 	ok       int64
@@ -194,36 +207,37 @@ type keyAccum struct {
 
 // Snapshot is everything the panel reads in one call.
 type Snapshot struct {
-	StartedAt           time.Time           `json:"started_at"`
-	Completed           int64               `json:"completed"`
-	InFlight            int64               `json:"in_flight"`
-	Succeeded           int64               `json:"succeeded"`
-	Failed              int64               `json:"failed"`
-	SuccessRate         float64             `json:"success_rate"`
-	HTTPSuccessRate     float64             `json:"http_success_rate"`
-	AvgDurationMs       float64             `json:"avg_duration_ms"`
-	DurationP50Ms       float64             `json:"duration_p50_ms"`
-	DurationP95Ms       float64             `json:"duration_p95_ms"`
-	TTFP50Ms            float64             `json:"ttfb_p50_ms"`
-	TTFP95Ms            float64             `json:"ttfb_p95_ms"`
-	TTFBCount           int                 `json:"ttfb_samples"`
-	TTFTP50Ms           float64             `json:"ttft_p50_ms"`
-	TTFTP95Ms           float64             `json:"ttft_p95_ms"`
-	TTFTSamples         int                 `json:"ttft_samples"`
-	FirstFrameP50Ms     float64             `json:"first_frame_p50_ms"`
-	FirstFrameP95Ms     float64             `json:"first_frame_p95_ms"`
-	FirstFrameCount     int                 `json:"first_frame_samples"`
-	FirstContentP50     float64             `json:"first_content_p50_ms"`
-	FirstContentP95     float64             `json:"first_content_p95_ms"`
-	FirstContentSamples int                 `json:"first_content_samples"`
-	CacheSamples        int                 `json:"cache_samples"`
-	CacheInputTokens    int64               `json:"cache_input_tokens"`
-	CacheReadTokens     int64               `json:"cache_read_tokens"`
-	CacheHitRate        float64             `json:"cache_hit_rate"`
-	ContextUsedAvg      float64             `json:"context_used_avg,omitempty"`
-	ByKey               map[string]KeyStats `json:"by_key,omitempty"`
-	Recent              []Event             `json:"recent"`
-	Archive             ArchiveStats        `json:"archive"`
+	StartedAt           time.Time             `json:"started_at"`
+	Completed           int64                 `json:"completed"`
+	InFlight            int64                 `json:"in_flight"`
+	Succeeded           int64                 `json:"succeeded"`
+	Failed              int64                 `json:"failed"`
+	SuccessRate         float64               `json:"success_rate"`
+	HTTPSuccessRate     float64               `json:"http_success_rate"`
+	AvgDurationMs       float64               `json:"avg_duration_ms"`
+	DurationP50Ms       float64               `json:"duration_p50_ms"`
+	DurationP95Ms       float64               `json:"duration_p95_ms"`
+	TTFP50Ms            float64               `json:"ttfb_p50_ms"`
+	TTFP95Ms            float64               `json:"ttfb_p95_ms"`
+	TTFBCount           int                   `json:"ttfb_samples"`
+	TTFTP50Ms           float64               `json:"ttft_p50_ms"`
+	TTFTP95Ms           float64               `json:"ttft_p95_ms"`
+	TTFTSamples         int                   `json:"ttft_samples"`
+	FirstFrameP50Ms     float64               `json:"first_frame_p50_ms"`
+	FirstFrameP95Ms     float64               `json:"first_frame_p95_ms"`
+	FirstFrameCount     int                   `json:"first_frame_samples"`
+	FirstContentP50     float64               `json:"first_content_p50_ms"`
+	FirstContentP95     float64               `json:"first_content_p95_ms"`
+	FirstContentSamples int                   `json:"first_content_samples"`
+	CacheSamples        int                   `json:"cache_samples"`
+	CacheInputTokens    int64                 `json:"cache_input_tokens"`
+	CacheReadTokens     int64                 `json:"cache_read_tokens"`
+	CacheHitRate        float64               `json:"cache_hit_rate"`
+	ContextUsedAvg      float64               `json:"context_used_avg,omitempty"`
+	ByKey               map[string]KeyStats   `json:"by_key,omitempty"`
+	ByModel             map[string]ModelStats `json:"by_model,omitempty"`
+	Recent              []Event               `json:"recent"`
+	Archive             ArchiveStats          `json:"archive"`
 }
 
 // Recorder is the concurrency-safe entry point.
@@ -400,7 +414,29 @@ func (r *Recorder) Snapshot() Snapshot {
 	var cacheIn, cacheRead int64
 	var cacheSamples int
 	var ctxUsedSum int64
+	type modelAccum struct {
+		requests int64
+		ok       int64
+		durSum   int64
+		ttfts    []float64
+	}
+	byModel := map[string]*modelAccum{}
 	for _, e := range out.Recent {
+		if e.Model != "" {
+			acc := byModel[e.Model]
+			if acc == nil {
+				acc = &modelAccum{}
+				byModel[e.Model] = acc
+			}
+			acc.requests++
+			if e.OK {
+				acc.ok++
+			}
+			acc.durSum += e.DurationMs
+			if e.TTFTMs > 0 {
+				acc.ttfts = append(acc.ttfts, float64(e.TTFTMs))
+			}
+		}
 		if e.CacheInputTokens > 0 {
 			cacheSamples++
 			cacheIn += int64(e.CacheInputTokens)
@@ -445,6 +481,24 @@ func (r *Recorder) Snapshot() Snapshot {
 	}
 	if cacheSamples > 0 {
 		out.ContextUsedAvg = float64(ctxUsedSum) / float64(cacheSamples)
+	}
+	if len(byModel) > 0 {
+		out.ByModel = make(map[string]ModelStats, len(byModel))
+		for model, acc := range byModel {
+			ms := ModelStats{
+				Requests:    acc.requests,
+				Succeeded:   acc.ok,
+				Failed:      acc.requests - acc.ok,
+				TTFTSamples: len(acc.ttfts),
+			}
+			if acc.requests > 0 {
+				ms.SuccessRate = float64(acc.ok) / float64(acc.requests)
+				ms.AvgDurationMs = float64(acc.durSum) / float64(acc.requests)
+			}
+			ms.TTFTP50Ms = percentileSorted(acc.ttfts, 0.50)
+			ms.TTFTP95Ms = percentileSorted(acc.ttfts, 0.95)
+			out.ByModel[model] = ms
+		}
 	}
 	return out
 }

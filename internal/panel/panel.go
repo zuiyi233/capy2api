@@ -73,6 +73,15 @@ type Deps struct {
 	Logs *Ring
 	// RequestLog holds per-request metrics and the optional archive.
 	RequestLog *reqlog.Recorder
+	// ClientCache releases cached outbound clients for removed accounts.
+	// Optional; implemented by server.Server.
+	ClientCache ClientCacheAdmin
+}
+
+// ClientCacheAdmin drops cached public-API clients when an account is removed
+// or its API key changes.
+type ClientCacheAdmin interface {
+	EvictPublicClient(apiKey string)
 }
 
 // Panel handles /panel/*.
@@ -80,6 +89,9 @@ type Panel struct {
 	d Deps
 	// logins holds in-flight email-code sign-ins. See login.go.
 	logins *loginStore
+	// saveMu serializes config/key mutations with their persistence so two
+	// concurrent panel saves cannot interleave or roll back each other.
+	saveMu sync.Mutex
 }
 
 // New builds a Panel.
@@ -125,16 +137,22 @@ func (p *Panel) Routes(mux *http.ServeMux) {
 // learns nothing about the key from how far a mismatch got.
 func (p *Panel) guard(h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if p.d.APIKey != "" {
-			got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-			want := sha256.Sum256([]byte(p.d.APIKey))
-			have := sha256.Sum256([]byte(got))
-			if subtle.ConstantTimeCompare(want[:], have[:]) != 1 {
-				writeJSON(w, http.StatusUnauthorized, map[string]any{
-					"error": map[string]string{"code": "invalid_api_key", "message": "invalid api key"},
-				})
-				return
-			}
+		if p.d.APIKey == "" {
+			// Fail closed: an unconfigured operator credential must not turn the
+			// management UI and account API into an open endpoint.
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+				"error": map[string]string{"code": "panel_disabled", "message": "panel requires a configured api_key"},
+			})
+			return
+		}
+		got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		want := sha256.Sum256([]byte(p.d.APIKey))
+		have := sha256.Sum256([]byte(got))
+		if subtle.ConstantTimeCompare(want[:], have[:]) != 1 {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{
+				"error": map[string]string{"code": "invalid_api_key", "message": "invalid api key"},
+			})
+			return
 		}
 		h(w, r)
 	}
@@ -684,11 +702,15 @@ func (p *Panel) testAccount(w http.ResponseWriter, r *http.Request) {
 
 func (p *Panel) removeAccount(w http.ResponseWriter, r *http.Request) {
 	uid := r.PathValue("uid")
+	acc, _ := p.d.Store.Get(uid)
 	if err := p.d.Store.Delete(uid); err != nil {
 		fail(w, http.StatusInternalServerError, "delete_failed", err.Error())
 		return
 	}
 	p.d.Pool.Remove(uid)
+	if p.d.ClientCache != nil && acc != nil {
+		p.d.ClientCache.EvictPublicClient(acc.APIKey)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "uid": uid})
 }
 
@@ -870,12 +892,13 @@ func parseTimeParam(v string) (time.Time, error) {
 // ---- config -----------------------------------------------------------------
 
 func (p *Panel) getConfig(w http.ResponseWriter, r *http.Request) {
+	models := p.d.Cfg.ModelsSnapshot()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"models": map[string]any{
-			"ads_only":      p.d.Cfg.Models.AdsOnly,
-			"allow":         p.d.Cfg.Models.Allow,
-			"hidden":        p.d.Cfg.Models.Hidden,
-			"allow_unknown": p.d.Cfg.Models.AllowUnknown,
+			"ads_only":      models.AdsOnly,
+			"allow":         models.Allow,
+			"hidden":        models.Hidden,
+			"allow_unknown": models.AllowUnknown,
 		},
 		"pool": map[string]any{
 			"strategy":      p.d.Cfg.Pool.Strategy,
@@ -904,21 +927,27 @@ func (p *Panel) saveConfig(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadRequest, "bad_json", err.Error())
 		return
 	}
+	p.saveMu.Lock()
+	defer p.saveMu.Unlock()
+	prev := p.d.Cfg.ModelsSnapshot()
 	if m := patch.Models; m != nil {
+		next := prev
 		if m.AdsOnly != nil {
-			p.d.Cfg.Models.AdsOnly = *m.AdsOnly
+			next.AdsOnly = *m.AdsOnly
 		}
 		if m.Allow != nil {
-			p.d.Cfg.Models.Allow = *m.Allow
+			next.Allow = append([]string(nil), (*m.Allow)...)
 		}
 		if m.Hidden != nil {
-			p.d.Cfg.Models.Hidden = *m.Hidden
+			next.Hidden = append([]string(nil), (*m.Hidden)...)
 		}
 		if m.AllowUnknown != nil {
-			p.d.Cfg.Models.AllowUnknown = *m.AllowUnknown
+			next.AllowUnknown = *m.AllowUnknown
 		}
+		p.d.Cfg.SetModels(next)
 	}
 	if err := p.d.SaveConfig(p.d.Cfg); err != nil {
+		p.d.Cfg.SetModels(prev)
 		fail(w, http.StatusInternalServerError, "save_failed", err.Error())
 		return
 	}
@@ -994,6 +1023,8 @@ func (p *Panel) saveKeys(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadRequest, "bad_json", err.Error())
 		return
 	}
+	p.saveMu.Lock()
+	defer p.saveMu.Unlock()
 	existing := map[string]string{}
 	for _, sp := range p.d.Keys.APIKeys() {
 		existing[sp.Name] = sp.Key
@@ -1003,11 +1034,18 @@ func (p *Panel) saveKeys(w http.ResponseWriter, r *http.Request) {
 			req.Keys[i].Key = existing[strings.TrimSpace(req.Keys[i].Name)]
 		}
 	}
+	prevKeys := p.d.Cfg.APIKeysSnapshot()
 	if err := p.d.Keys.SetAPIKeys(req.Keys); err != nil {
 		fail(w, http.StatusBadRequest, "invalid_keys", err.Error())
 		return
 	}
 	if err := p.d.SaveConfig(p.d.Cfg); err != nil {
+		p.d.Cfg.SetAPIKeys(prevKeys)
+		if k, ok := p.d.Keys.(interface {
+			SetAPIKeys([]config.APIKeySpec) error
+		}); ok {
+			_ = k.SetAPIKeys(prevKeys)
+		}
 		fail(w, http.StatusInternalServerError, "save_failed", err.Error())
 		return
 	}

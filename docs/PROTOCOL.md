@@ -886,26 +886,29 @@ Capy agent 的内置工具与 OpenAI 客户端 `tools` 不是同一体系，因�
     `response.output_item.done`；收尾 `response.completed`。失败时发 `event: error` +
     `response.failed`（status=failed + error）。reasoning 仅用于 reason 回落与指标，不产生 Responses
     reasoning 条目。
-  - `previous_response_id` 续聊：`internal/server/response_store.go` 维护有界内存表
+  - `previous_response_id` 续聊：`internal/server/response_store.go` 维护有界映射
     `responseID -> (scope, sessionKey)`，scope 为调用方 API key 名称，TTL 取 `pool.sticky_ttl`（默认 30m），
     容量为 `pool.session_max * 2`（不足时淘汰最旧）。`handleResponses` 在请求前解析该 id 并写入内部
     `continuationKey`，`resolveSession` 以 `previous_response_id` 为最高优先级直接绑定原会话粘性键；
     id 未知/过期/跨 key 返回 400 `invalid_request`。只有成功完成（非流式 200 或流式 `response.completed`）
-    的响应才写入映射；非流式 id 与流式 `Start` 生成的 `resp_...` 一致。映射不落盘，重启后失效。
-- **模型清单兼容**：`/v1/models` 每个条目补 `modalities` 与 `supports_reasoning`（已有字段不覆盖）。
-  当前免费模型里 `deepseek/deepseek-v4.1-flash*`、`zai/glm-5.3-flash*` 标为 `input:["text","image"]` / `supports_vision:true`，
-  其余（如 `particle/particle-1`）保持 `input:["text"]` / `supports_vision:false`；新增 `GET /v1/models/{model...}`，支持含 `/` 的模型 id
+    的响应才写入映射；非流式 id 与流式 `Start` 生成的 `resp_...` 一致。过期队列用最小堆、容量淘汰用
+    链表，均为 O(log n)；`pool.session_persist` 开启时原子落盘到 `<data_dir>/responses.json`（5s 周期
+    与退出时 flush），重启后仍可续聊。
+- **模型清单兼容**：`/v1/models` 只返回模型身份字段（`id`/`object`/`created`/`owned_by`/`name`），
+  不再写入 `modalities`/`supports_vision`/`supports_reasoning` 等能力判断；模型能力边界由上层 AI Agent
+  自行声明，网关不维护模型能力表也不据此拦截请求。`GET /v1/models/{model...}` 支持含 `/` 的模型 id
   （如 `particle/particle-1`），隐藏或未知模型返回 404 `model_not_found`。
-- **162 验证**：见 `docs/OPTIMIZATION_BACKLOG.md` 末尾「协议兼容层」章节（162 真模型 e2e 覆盖 Anthropic
-  非流式/流式/工具调用/工具结果续轮、Responses 非流式/流式/工具调用/工具结果续轮、OpenAI Chat 流式与
-  工具回归、模型能力字段/单模型查询、count_tokens 与未鉴权错误信封）。
+- **162 验证**：见 `docs/OPTIMIZATION_BACKLOG.md` 末尾「协议兼容层」章节（历史轮次）；2026-12-18 轮次
+  的当前行为见 §11.10。
 
 ### 11.7 多模态图片输入（2026-12-17 续，三协议已实测）
 
 - **输入格式**：OpenAI Chat `content[].image_url`、Responses `input_image`（`image_url`）、Anthropic `image`
   块（base64 / url source）。`data:` URI 直接解码；公网 http(s) URL 由网关拉取（20s 超时，自定义 dialer
-  拒绝 loopback/private/link-local/multicast，禁用代理防绕过）。限制：每轮最多 8 张、单图 20MB、总 40MB；
-  畸形 base64/不支持 scheme/`file_id:` 返回 HTTP 400 `invalid_request`。纯图片无文本时用默认提示词。
+  拒绝 loopback/private/link-local/multicast、CGNAT/Tailscale 共享段、文档/基准测试/保留段、
+  NAT64/6to4/ULA 等，禁用代理防绕过），并校验响应 Content-Type 与魔数一致且为受支持图片，拒绝 HTML/JSON/
+  远程 SVG。限制：每轮最多 8 张、单图 20MB、总 40MB；畸形 base64/不支持 scheme/`file_id:` 返回 HTTP 400
+  `invalid_request`。纯图片无文本时用默认提示词。
 - **上传链路**：`POST /api/v1/files` body `{"files":[{name,mediaType,sizeBytes}]}` → 返回 presign
   `targets`；网关对 `url` 直接 `PUT` 原始字节（精确 `Content-Type`/`Content-Length`，不带 Authorization）。
   结果按账号缓存在本次请求内，重试/恢复不重复上传。
@@ -913,21 +916,20 @@ Capy agent 的内置工具与 OpenAI 客户端 `tools` 不是同一体系，因�
   `{fileId,name,mediaType,sizeBytes}` 全字段，只给 `fileId/name` 会 400；上传成功后已补齐。
 - **会话语义**：图片摘要纳入 `promptKey` / `requestDigest`，避免同文不同图碰撞；纯图片轮次的
   `transcriptBlock` 记为 `[attached image]` / `[attached N images]`。
-- **162 实测**：128×128 四象限 PNG（左上红/右上绿/左下蓝/右下黄，避免 1×1、64×64 小图失真和可猜）
+- **162 实测（2026-12-17 历史轮次）**：128×128 四象限 PNG（左上红/右上绿/左下蓝/右下黄，避免 1×1、64×64 小图失真和可猜）
   经 OpenAI Chat（非流式/流式）、Anthropic、Responses 三协议对 DeepSeek 与 GLM-5.3-Flash 均正确回答
-  `红/绿/蓝/黄`，usage 非零；`/v1/models` 能力字段按模型显式维护：DeepSeek/GLM 为 `input:["text","image"]`
-  + `supports_vision:true`，Particle 为 `input:["text"]` + `supports_vision:false`（未对其图片请求做拒绝/拦截，
-  上游 Capy agent 层仍可能处理图片）。畸形 base64 立即 400。
+  `红/绿/蓝/黄`，usage 非零。当前 `/v1/models` 不再携带能力字段（见 §11.10）；畸形 base64 立即 400。
 - **未支持**：非图片文件（PDF/音频/视频）、Responses/Chat 的 `file_id` 引用、内网 URL。
 
 ### 11.8 P0/P1 稳健性收尾：public SSE usage 回填、`previous_response_id`、CI（2026-12-17 续）
 
-- **public SSE usage 回填**：`streamViaPublic` 成功返回后若 `req.usage.empty()`，调用
+- **public SSE usage 回填**：`streamViaPublic` 成功返回后若 `req.usage.empty()` 且非流式，调用
   `fetchTurnUsage`（`internal/server/usage_fetch.go`）在 `upstream.usage_fetch_timeout`（默认 `4s`，
-  `0` 关闭）内读 app API 事件列表（最多 2 次尝试、`limit=10`，共用一个总预算），取最新匹配 assistant 用量并 `req.usage.add`。Anthropic / Responses /
-  OpenAI Chat 的流式与非流式响应都共享这一用量，`stream_options.include_usage` 与 Anthropic
-  `message_delta.usage` / Responses `response.completed.response.usage` 不再恒为 0；`collectTurnCache`
-  收到 `knownUsage` 时跳过一次 ListEvents。超时或查询失败只记日志、不改变已成功回合的结果。
+  `0` 关闭）内读 app API 事件列表（最多 2 次尝试、两次间 200ms 退避、`limit=10`，共用一个总预算），取最新
+  匹配 assistant 用量并 `req.usage.add`。2026-12-18 起流式回合不再同步等待该回填（避免 SSE Finish 被拖慢
+  最多 4s），由异步 `collectTurnCache` 回填 token/cache 统计；流式 `include_usage` 帧在上游 SSE 未给 usage
+  时可能为 0。非流式 Chat / Anthropic / Responses 的 usage 仍同步回填、不为 0。超时或查询失败只记日志、
+  不改变已成功回合的结果。
 - **`previous_response_id`**：见 §11.6；成功响应建立 `responseID -> sessionKey` 内存映射（按 API key
   隔离、TTL=`pool.sticky_ttl`、容量=`pool.session_max*2`），后续请求最高优先级绑定原会话；未知/过期 id
   返回 400 `invalid_request`，不会静默丢上下文。仅内存保存，重启/build 切换后失效。
@@ -971,3 +973,36 @@ Capy agent 的内置工具与 OpenAI 客户端 `tools` 不是同一体系，因�
 - **测试**：`TestStreamViaPublicReconnectsWithCursorAndContinuesPrefix`（断流重连、cursor、前缀去重、
   `stream_reconnects`）、`TestEarlyStreamStatsTrackChunksAndGaps`、`TestRealtimeTerminalOnlyConfigurable`、
   `TestRealtimeTerminalOnlyAndSubscribeWaitConfig`（默认/环境变量/显式空数组覆盖）。
+
+### 11.10 2026-12-18 审计加固（10 项）
+
+1. **配置并发安全**：`Config` 增 `mu`（RWMutex）与 `ModelsSnapshot/SetModels/APIKeysSnapshot/SetAPIKeys`；
+   面板保存模型策略/命名 key 时串行化并原子替换配置；`Config.Save` 改为同目录临时文件 + fsync + chmod 0600
+   + 保留原 uid/gid + rename，避免并发写入撕裂。服务端 `/v1/models` 与模型过滤均读快照。
+2. **Realtime Hub 慢消费者隔离**：`dispatch` 非阻塞发送，队列满直接摘除并 `markLost` 该订阅，不再阻塞
+   readLoop；`HubStats.slow_drops` 与 `/metrics capy2api_realtime_slow_subscriber_drops_total` 可观测；
+   SSE 写入和心跳加 30s 写超时（`statusWriter` 实现 `Unwrap` 支持 `http.ResponseController`），客户端断开后
+   流式回调返回错误。
+3. **SSRF 加固**：远程图片拉取 dial-time 拒绝 CGNAT/Tailscale（100.64/10）、文档/基准/组播/保留段与
+   IPv6 特殊前缀（NAT64/6to4/ULA 等），校验响应声明 Content-Type 与实际图片魔数一致且非 SVG。
+4. **管理面鉴权收紧**：`/status`、`/metrics` 只接受 legacy/master API key（命名推理 key 401）；
+   `keyGate` 无凭据时 fail-closed；面板未配置 `api_key` 返回 503 `panel_disabled`；`/status` 账号 UID
+   哈希化并清空 Email/Name/Org，`/metrics` 的 `uid` 标签为 `acct-<sha256 前 6 字节>`。
+5. **usage 回填**：流式终态与同步 `fetchTurnUsage` 解耦；两次尝试间加 200ms 退避；日志带 `req=<id>`。
+6. **上传错误分类**：`POST /files` 的 5xx/传输错误/畸形 JSON/目标数量不匹配，以及 target 缺字段/非法 URL
+   均归为 `fileUploadError`（`StorageFailure`，HTTP 503，不惩罚账号池）；401/403/429/4xx 保留 `StatusError`
+   供池分类；传输错误文案不泄露上游 URL。
+7. **Responses 映射与 client 缓存**：`responseStore` 用过期最小堆 + 插入顺序链表实现 O(log n) 过期/淘汰，
+   并在 `pool.session_persist` + `data_dir` 下 5s 周期/退出原子落盘 `responses.json`、启动恢复；出站
+   `publicClient` 缓存上限 64 项/30 分钟 TTL，淘汰时 `CloseIdleConnections`，面板删号经 `ClientCache`
+   显式驱逐。
+8. **模型能力不硬编码**：删除 `visionModelPrefixes/modelSupportsImage/modelModalities/decorateModelObject`；
+   `/v1/models` 不注入 `modalities`/`supports_vision`/`supports_reasoning`，能力由上层 AI Agent 声明。
+9. **流式分歧可观测**：`earlyStream` 记录 `Divergences` 并回调 server 原子计数；`reqlog.Event` 增
+   `stream_divergences`；日志含 `req=<id>`；`/status.stream_diagnostics` 与
+   `/metrics capy2api_stream_divergences_total`、`capy2api_stream_single_block_turns_total` 暴露。
+10. **测试与指标**：新增 `by_model`（每模型请求数/成功率/TTFT p50/p95，Prometheus
+    `capy2api_model_ttft_p50_ms/p95_ms`）；补充 config 并发/原子写、面板并发保存与 fail-closed、Hub 慢消费者、
+    CGNAT/保留网段与 MIME 校验、管理面鉴权与脱敏、response 持久化、client 缓存、上传分类、流式分歧等单测；
+    `go test -race ./...` 全通过；日志关键路径（public SSE 重连/done/stats、realtime、usage fetch、SSE 写错误）
+    统一带 request_id。

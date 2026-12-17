@@ -1,66 +1,41 @@
 package server
 
-import "testing"
+import (
+	"encoding/json"
+	"testing"
 
-func TestModelModalitiesVisionCapabilities(t *testing.T) {
-	vision := []string{
+	"capy2api/internal/config"
+)
+
+// Model capability boundaries are owned by the calling AI agent configuration;
+// the gateway must not hardcode a model allowlist or fabricate capability
+// fields in /v1/models.
+func TestModelObjectLeavesCapabilitiesToCaller(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Models.Allow = []string{
 		"deepseek/deepseek-v4.1-flash-ads",
-		"deepseek/deepseek-v4.1-flash-1017",
 		"zai/glm-5.3-flash-ads",
-		"zai/glm-5.3-flash",
-	}
-	for _, id := range vision {
-		obj := decorateModelObject(map[string]any{"id": id})
-		mod, ok := obj["modalities"].(map[string]any)
-		if !ok {
-			t.Fatalf("%s: missing modalities object: %#v", id, obj["modalities"])
-		}
-		in, _ := mod["input"].([]string)
-		if len(in) != 2 || in[0] != "text" || in[1] != "image" {
-			t.Errorf("%s: input modalities = %v, want [text image]", id, in)
-		}
-		if obj["supports_vision"] != true {
-			t.Errorf("%s: supports_vision = %v, want true", id, obj["supports_vision"])
-		}
-	}
-
-	textOnly := []string{
 		"particle/particle-1",
-		"zai/glm-5.3-flash-lite",
-		"deepseek/deepseek-v4.1-chat-ads",
-		"",
 	}
-	for _, id := range textOnly {
-		obj := decorateModelObject(map[string]any{"id": id})
-		mod, ok := obj["modalities"].(map[string]any)
-		if !ok {
-			t.Fatalf("%s: missing modalities object", id)
+	s := New(cfg, nil, nil, nil)
+	created := s.modelsCreated()
+	for _, id := range cfg.Models.Allow {
+		obj := s.modelObject(id, "", created)
+		b, err := json.Marshal(obj)
+		if err != nil {
+			t.Fatal(err)
 		}
-		in, _ := mod["input"].([]string)
-		if len(in) != 1 || in[0] != "text" {
-			t.Errorf("%s: input modalities = %v, want [text]", id, in)
+		var decoded map[string]any
+		if err := json.Unmarshal(b, &decoded); err != nil {
+			t.Fatal(err)
 		}
-		if obj["supports_vision"] != false {
-			t.Errorf("%s: supports_vision = %v, want false", id, obj["supports_vision"])
+		for _, forbidden := range []string{"modalities", "supports_vision", "supports_reasoning"} {
+			if _, ok := decoded[forbidden]; ok {
+				t.Errorf("%s: gateway invented capability field %q: %v", id, forbidden, decoded)
+			}
 		}
-	}
-}
-
-func TestDecorateModelObjectPreservesUpstreamFields(t *testing.T) {
-	obj := decorateModelObject(map[string]any{
-		"id":                 "zai/glm-5.3-flash-ads",
-		"modalities":         map[string]any{"input": []string{"text"}},
-		"owned_by":           "capy",
-		"supports_reasoning": false,
-	})
-	if obj["owned_by"] != "capy" {
-		t.Fatalf("owned_by changed: %#v", obj)
-	}
-	if obj["supports_reasoning"] != false {
-		t.Fatalf("upstream supports_reasoning overwritten: %#v", obj)
-	}
-	in := obj["modalities"].(map[string]any)["input"].([]string)
-	if len(in) != 1 {
-		t.Fatalf("upstream modalities overwritten: %#v", obj["modalities"])
+		if decoded["id"] != id || decoded["object"] != "model" {
+			t.Errorf("%s: unexpected identity fields: %v", id, decoded)
+		}
 	}
 }

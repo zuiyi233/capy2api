@@ -4,7 +4,6 @@ import (
 	"context"
 	"log"
 	"net/http"
-	"strings"
 	"sync"
 	"time"
 
@@ -220,13 +219,15 @@ func (c *modelCache) status() map[string]any {
 
 // discoveryEnabled reports whether /v1/models is answered from discovery.
 func (s *Server) discoveryEnabled() bool {
-	return s.cfg.Models.AdsOnly && len(s.cfg.Models.Allow) == 0
+	m := s.cfg.ModelsSnapshot()
+	return m.AdsOnly && len(m.Allow) == 0
 }
 
 // modelFilter returns the model id Acquire should filter on, or "" when
 // selection should not be restricted (manual allow list / allow_unknown).
 func (s *Server) modelFilter(model string) string {
-	if s.cfg.Models.AllowUnknown || len(s.cfg.Models.Allow) > 0 {
+	m := s.cfg.ModelsSnapshot()
+	if m.AllowUnknown || len(m.Allow) > 0 {
 		return ""
 	}
 	return model
@@ -398,18 +399,19 @@ func containsFree(list []upstream.FreeModel, id string) bool {
 //
 // models.allow_unknown bypasses the restriction in all cases.
 func (s *Server) modelAllowed(ctx context.Context, id string) bool {
-	if s.cfg.Models.AllowUnknown {
+	m := s.cfg.ModelsSnapshot()
+	if m.AllowUnknown {
 		return true
 	}
-	if len(s.cfg.Models.Allow) > 0 {
-		for _, a := range s.cfg.Models.Allow {
+	if len(m.Allow) > 0 {
+		for _, a := range m.Allow {
 			if a == id {
 				return true
 			}
 		}
 		return false
 	}
-	if !s.cfg.Models.AdsOnly {
+	if !m.AdsOnly {
 		return true
 	}
 	free, lastAt, err := s.models.mergedFree()
@@ -427,67 +429,10 @@ func (s *Server) modelAllowed(ctx context.Context, id string) bool {
 	return containsFree(free, id)
 }
 
-// visionModelPrefixes lists the free Capy models that accept real image
-// input. The upstream catalogue does not expose modality metadata, so this is
-// the explicit capability table used by /v1/models clients. Checked against the
-// live free set on 2026-12-17: particle/particle-1 is text-only, while
-// DeepSeek V4.1 Flash and Zhipu GLM-5.3-Flash are vision-capable.
-var visionModelPrefixes = []string{
-	"deepseek/deepseek-v4.1-flash",
-	"zai/glm-5.3-flash",
-}
-
-func modelSupportsImage(id string) bool {
-	id = strings.TrimSpace(strings.ToLower(id))
-	for _, prefix := range visionModelPrefixes {
-		if id == prefix || id == prefix+"-ads" {
-			return true
-		}
-		// Dated aliases such as deepseek-v4.1-flash-1017 keep vision; other
-		// named variants (e.g. a hypothetical -lite) do not.
-		if suffix, ok := strings.CutPrefix(id, prefix+"-"); ok && suffix != "" {
-			digits := true
-			for _, r := range suffix {
-				if r < '0' || r > '9' {
-					digits = false
-					break
-				}
-			}
-			if digits {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func modelModalities(id string) map[string]any {
-	input := []string{"text"}
-	if modelSupportsImage(id) {
-		input = append(input, "image")
-	}
-	return map[string]any{"input": input, "output": []string{"text"}}
-}
-
-// decorateModelObject adds capability hints that agent clients (Cline,
-// Magpie, OpenAI Responses SDKs) read when deciding whether a model can be
-// used for text, images and reasoning. Existing fields from upstream are
-// preserved.
-func decorateModelObject(obj map[string]any) map[string]any {
-	id, _ := obj["id"].(string)
-	vision := modelSupportsImage(id)
-	if _, ok := obj["modalities"]; !ok {
-		obj["modalities"] = modelModalities(id)
-	}
-	if _, ok := obj["supports_vision"]; !ok {
-		obj["supports_vision"] = vision
-	}
-	if _, ok := obj["supports_reasoning"]; !ok {
-		obj["supports_reasoning"] = true
-	}
-	return obj
-}
-
+// Model capability boundaries (text/image/reasoning support) are declared by
+// the calling AI agent configuration, not inferred or hardcoded here. /v1/models
+// returns only upstream identity fields so the gateway does not invent
+// capability metadata or block requests based on a model allowlist.
 func (s *Server) modelObject(id, name string, created int64) map[string]any {
 	obj := map[string]any{
 		"id": id, "object": "model", "created": created, "owned_by": "capy",
@@ -495,7 +440,7 @@ func (s *Server) modelObject(id, name string, created int64) map[string]any {
 	if name != "" {
 		obj["name"] = name
 	}
-	return decorateModelObject(obj)
+	return obj
 }
 
 // handleModels serves the model list.
@@ -504,16 +449,17 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusUnauthorized, "invalid_api_key", "invalid api key")
 		return
 	}
+	policy := s.cfg.ModelsSnapshot()
 	hidden := map[string]bool{}
-	for _, h := range s.cfg.Models.Hidden {
+	for _, h := range policy.Hidden {
 		hidden[h] = true
 	}
 	created := s.modelsCreated()
 
 	// Manual override list.
-	if len(s.cfg.Models.Allow) > 0 {
-		data := make([]map[string]any, 0, len(s.cfg.Models.Allow))
-		for _, id := range s.cfg.Models.Allow {
+	if len(policy.Allow) > 0 {
+		data := make([]map[string]any, 0, len(policy.Allow))
+		for _, id := range policy.Allow {
 			if hidden[id] {
 				continue
 			}
@@ -524,7 +470,7 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Discovered free set.
-	if s.cfg.Models.AdsOnly {
+	if policy.AdsOnly {
 		free, err := s.freeModels(r.Context())
 		if err != nil && len(free) == 0 {
 			log.Printf("models: free discovery failed, serving default only: %v", err)
@@ -575,7 +521,8 @@ func (s *Server) handleModelByID(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("model")
-	for _, h := range s.cfg.Models.Hidden {
+	policy := s.cfg.ModelsSnapshot()
+	for _, h := range policy.Hidden {
 		if h == id {
 			id = ""
 			break
@@ -586,8 +533,8 @@ func (s *Server) handleModelByID(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	created := s.modelsCreated()
-	if len(s.cfg.Models.Allow) > 0 {
-		for _, a := range s.cfg.Models.Allow {
+	if len(policy.Allow) > 0 {
+		for _, a := range policy.Allow {
 			if a == id {
 				writeJSON(w, http.StatusOK, s.modelObject(id, "", created))
 				return
@@ -596,7 +543,7 @@ func (s *Server) handleModelByID(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "model_not_found", "model not found")
 		return
 	}
-	if s.cfg.Models.AdsOnly {
+	if policy.AdsOnly {
 		free, _ := s.freeModels(r.Context())
 		for _, f := range free {
 			if f.ID == id {
@@ -629,9 +576,9 @@ func (s *Server) handleModelByID(w http.ResponseWriter, r *http.Request) {
 // runModelRefresher warms the model cache at startup and refreshes it at ~80%
 // of the TTL in the background until ctx is cancelled.
 func (s *Server) runModelRefresher(ctx context.Context) {
-	if s.discoveryEnabled() || !s.cfg.Models.AdsOnly {
+	if policy := s.cfg.ModelsSnapshot(); s.discoveryEnabled() || !policy.AdsOnly {
 		warmCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
-		_ = s.refreshModels(warmCtx, s.cfg.Models.AdsOnly)
+		_ = s.refreshModels(warmCtx, policy.AdsOnly)
 		cancel()
 	}
 	interval := s.models.ttl * 8 / 10
@@ -645,11 +592,12 @@ func (s *Server) runModelRefresher(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if len(s.cfg.Models.Allow) > 0 {
+			policy := s.cfg.ModelsSnapshot()
+			if len(policy.Allow) > 0 {
 				continue
 			}
 			rctx, cancel := context.WithTimeout(ctx, 45*time.Second)
-			_ = s.refreshModels(rctx, s.cfg.Models.AdsOnly)
+			_ = s.refreshModels(rctx, policy.AdsOnly)
 			cancel()
 		}
 	}
