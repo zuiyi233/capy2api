@@ -56,6 +56,11 @@ type chatRequest struct {
 	ConversationID string `json:"conversation_id,omitempty"`
 	SessionID      string `json:"session_id,omitempty"`
 	PromptCacheKey string `json:"prompt_cache_key,omitempty"`
+	// Responses API continuation fields (unexported so Chat clients cannot
+	// inject them). previousResponseID is resolved once in handleResponses to
+	// continuationKey, the sticky session key of the referenced response.
+	previousResponseID string
+	continuationKey    string
 	// Resolved once in prepareChat.
 	turnMedia  []resolvedMedia
 	mediaCache map[string][]uploadedTurnFile
@@ -619,6 +624,12 @@ func normalizeSessionHint(v string) string {
 // when both send the same session header.
 func (s *Server) resolveSession(r *http.Request, req *chatRequest) *sessionResolution {
 	scope := sessionKeyScope(r)
+	if key := strings.TrimSpace(req.continuationKey); key != "" {
+		return s.finishSessionResolution(r, req, sessionSelection{
+			Key:    key,
+			Source: "previous_response_id",
+		})
+	}
 	for _, h := range explicitSessionHeaders {
 		if v := headerValueCI(r, h.name); v != "" {
 			v = normalizeSessionHint(v)
@@ -1077,7 +1088,12 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 		if tr := traceFrom(ctx); tr != nil {
 			reqID = tr.getRequestID()
 		}
-		s.collectTurnCache(acc, jwt, org, jamID, key, reqID, collectFresh, collectBefore, collectGapMs, start)
+		var knownUsage *upstream.Usage
+		if req != nil && !req.usage.empty() {
+			u := req.usage.Usage
+			knownUsage = &u
+		}
+		s.collectTurnCache(acc, jwt, org, jamID, key, reqID, collectFresh, collectBefore, collectGapMs, start, knownUsage)
 	}()
 	sess := s.sess.get(key)
 	rotateReason := s.sess.consumeRotate(key)
@@ -1243,6 +1259,11 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 		cursor = newCursor
 		s.sess.updateCursor(key, cursor)
 		if err == nil {
+			if req != nil && req.usage.empty() {
+				if u := s.fetchTurnUsage(ctx, jwt, org, jamID, collectBefore, start); u != nil {
+					req.usage.add(u)
+				}
+			}
 			log.Printf("chat: jam=%s done via public SSE (cursor=%s sticky=%v setup=%s first_reason=%s first=%s total=%s rt_bytes=%d)",
 				jamID, cursor, sticky, setupDur.Round(time.Millisecond),
 				time.Duration(firstReasonNanos.Load()).Round(time.Millisecond),

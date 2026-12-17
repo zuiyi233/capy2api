@@ -2,7 +2,6 @@ package server
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"log"
 	"math"
@@ -273,7 +272,7 @@ func (s *Server) cacheStatsSnapshot() CacheStats {
 
 // collectTurnCache fetches usage and context accounting asynchronously after a
 // turn finishes. It never runs on the response path.
-func (s *Server) collectTurnCache(acc *store.Account, jwt, org, jamID, key, reqID string, fresh bool, beforeCursor string, idleGapMs int64, turnStart time.Time) {
+func (s *Server) collectTurnCache(acc *store.Account, jwt, org, jamID, key, reqID string, fresh bool, beforeCursor string, idleGapMs int64, turnStart time.Time, knownUsage *upstream.Usage) {
 	if !s.cacheMetricsEnabled() || acc == nil || jamID == "" {
 		return
 	}
@@ -282,26 +281,15 @@ func (s *Server) collectTurnCache(acc *store.Account, jwt, org, jamID, key, reqI
 		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 		defer cancel()
 		var usage *upstream.Usage
-		events, evErr := s.client.ListEvents(ctx, jwt, org, jamID, 30)
-		if evErr == nil {
-			for i := len(events) - 1; i >= 0; i-- {
-				ev := events[i]
-				if ev.Kind != "assistant" {
-					continue
-				}
-				if beforeCursor != "" && ev.ID <= beforeCursor {
-					continue
-				}
-				var p upstream.AssistantPayload
-				if json.Unmarshal(ev.Payload, &p) != nil || p.Usage == nil || p.Usage.InputTokens <= 0 {
-					continue
-				}
-				if t, ok := parsePayloadTime(p.CreatedAt); ok && t.Before(turnStart.Add(-2*time.Second)) {
-					continue
-				}
-				u := *p.Usage
-				usage = &u
-				break
+		var evErr error
+		if knownUsage != nil {
+			u := *knownUsage
+			usage = &u
+		} else {
+			events, err := s.client.ListEvents(ctx, jwt, org, jamID, 30)
+			evErr = err
+			if err == nil {
+				usage = findAssistantUsage(events, beforeCursor, turnStart)
 			}
 		}
 		cu, cuErr := s.client.GetContextUsage(ctx, jwt, org, jamID)

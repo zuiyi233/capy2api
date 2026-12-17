@@ -170,6 +170,9 @@ type Config struct {
 		// fresh turn skips jam creation. 0 disables.
 		PrewarmJams  int    `json:"prewarm_jams,omitempty"`
 		PrewarmModel string `json:"prewarm_model,omitempty"`
+		// UsageFetchTimeout bounds the app-API lookup used to fill token
+		// usage when the public SSE stream omitted it. 0 disables the lookup.
+		UsageFetchTimeout Duration `json:"usage_fetch_timeout,omitempty"`
 	} `json:"upstream"`
 
 	Models struct {
@@ -329,6 +332,7 @@ func Defaults() *Config {
 	c.Upstream.CompactWarnTokens = 300000
 	c.Upstream.CompactRotateTokens = 0
 	c.Upstream.PrewarmJams = 0
+	c.Upstream.UsageFetchTimeout = Duration(1500 * time.Millisecond)
 	// This gateway exists to expose Capy's free tiers, so the restriction is on
 	// by default.
 	c.Models.AdsOnly = true

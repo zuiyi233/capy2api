@@ -56,7 +56,9 @@ OpenAI 客户端 ──► capy2api ──► api.capy.ai ──► Capy agent�
 > 生效；强制调用工具时普通文本不会先泄漏给客户端，而是纠正重试一次。请求级错误（HTTP 400/4xx 校验、
 > 取消、`invalid_tool_call`）快速失败，不轮转账号、不惩罚账号池。请求体默认上限 32 MB
 > （`server.max_body_mb` / `CAPY2API_MAX_BODY_MB`），超限显式返回 413 `request_too_large`。
-> 流式请求带 `stream_options.include_usage=true` 时会在 `[DONE]` 前追加 usage 帧。
+> 流式请求带 `stream_options.include_usage=true` 时会在 `[DONE]` 前追加 usage 帧；所有传输路径（含
+> public SSE）在回合结束后会按 `upstream.usage_fetch_timeout`（默认 1.5s，0 关闭）从 app API 回填
+> token usage，因此 Chat / Anthropic / Responses 的 usage 不再恒为 0。
 >
 > 协议兼容层（2026-12-17 续）：三种入口共用同一套账号池、会话粘性、工具桥接、首字指标与错误分级。
 > Anthropic 客户端把 Base URL 指向网关根地址（`ANTHROPIC_BASE_URL=http://<host>:8791`）、密钥用
@@ -67,8 +69,9 @@ OpenAI 客户端 ──► capy2api ──► api.capy.ai ──► Capy agent�
 > OpenAI Responses 客户端把 Base URL 指向 `http://<host>:8791/v1`；`input` 支持字符串或
 > message/function_call/function_call_output 条目数组，流式按 `response.created` →
 > `output_item.added` / `output_text.delta` 或 `function_call_arguments.delta` → `response.completed`
-> 发送事件，失败时发 `error` + `response.failed`。两个适配层均为无状态：不支持
-> `previous_response_id` 服务端续聊，客户端需回传完整历史（或使用会话头保持暖对话）。
+> 发送事件，失败时发 `error` + `response.failed`。Responses 支持 `previous_response_id` 服务端续聊：
+> 网关把成功响应的 `resp_...` 映射到原会话粘性键（按 API key 隔离，TTL 同 `pool.sticky_ttl`，默认 30m），
+> 找不到或已过期返回 400 `invalid_request`；映射只在内存中保存，进程重启后仍需回传完整历史。
 >
 > 速度与缓存（2026-12-17 续）：每个账号懒创建并复用一个常驻 realtime WebSocket Hub
 > （`realtime.persistent` 默认开启，多 jam 订阅复用同一连接）；sticky 会话快照落盘到
@@ -83,8 +86,8 @@ OpenAI 客户端 ──► capy2api ──► api.capy.ai ──► Capy agent�
 
 - `upstream.prewarm_jams` 默认关闭。启用后可设置 `upstream.prewarm_model` 为单个模型 ID，留空则不限制模型。预热会额外创建上游会话；未确认初始化回合结束时走普通新建流程。
 - Responses 的 `reasoning.effort`、Chat 的 `reasoning_effort`、Messages 的 `output_config.effort` 只作用于当前请求。Particle-1 映射至 low/medium/high；DeepSeek V4.1 Flash Ads、GLM 5.3 Flash Ads 映射至 low/high/max（medium → high，xhigh → max）。none/minimal 使用最低档，不代表关闭思考。未知模型沿用 `upstream.reasoning_mode`。
-- `upstream.max_prompt_chars` 按 UTF-8 **字节**计，默认 120000，并非模型上下文窗口。优先保留指令与最新输入；无法容纳时返回 `prompt_too_large`。Responses 续聊请回传历史；仅凭 `previous_response_id` 无法恢复上下文，传入该字段会返回 400。
-- 轮询读取到的 assistant 用量会随响应返回，不额外阻塞请求查询账单。没有用量的传输路径仍可能返回零。流式输出中断会报告错误，收到部分正文不代表回合完成。
+- `upstream.max_prompt_chars` 按 UTF-8 **字节**计，默认 120000，并非模型上下文窗口。优先保留指令与最新输入；无法容纳时返回 `prompt_too_large`。Responses 可用 `previous_response_id` 延续同一会话（仅服务端内存映射，重启丢失；未知/过期 id 返回 400），跨重启或未命中时仍需回传历史。
+- 回合结束后会在限定超时内从 app API 回填 assistant 用量并随响应返回（`upstream.usage_fetch_timeout` 默认 `1500ms`，设为 `0` 关闭）；超时或上游未提供用量时计数可能为 0。流式输出中断会报告错误，收到部分正文不代表回合完成。
 
 ## 快速开始
 

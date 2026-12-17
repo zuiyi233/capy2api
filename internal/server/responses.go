@@ -62,15 +62,13 @@ func responsesToChat(rr *responsesRequest) (*chatRequest, error) {
 	if rr == nil {
 		return nil, errors.New("empty request")
 	}
-	if strings.TrimSpace(rr.PreviousResponse) != "" {
-		return nil, errors.New("previous_response_id is unsupported; resend the conversation history")
-	}
 	req := &chatRequest{
-		ReasoningEffort: rr.Reasoning.Effort,
-		Model:           rr.Model,
-		Stream:          rr.Stream,
-		User:            rr.User,
-		PromptCacheKey:  rr.PromptCacheKey,
+		ReasoningEffort:    rr.Reasoning.Effort,
+		Model:              rr.Model,
+		Stream:             rr.Stream,
+		User:               rr.User,
+		PromptCacheKey:     rr.PromptCacheKey,
+		previousResponseID: strings.TrimSpace(rr.PreviousResponse),
 	}
 	if strings.TrimSpace(rr.Instructions) != "" {
 		req.Messages = append(req.Messages, chatMessage{Role: "system", Content: jsonString(rr.Instructions)})
@@ -395,6 +393,18 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
+	if creq.previousResponseID != "" {
+		contKey, ok := s.responses.Get(sessionKeyScope(r), creq.previousResponseID)
+		if !ok {
+			if tr != nil {
+				tr.setError("invalid_request")
+			}
+			writeErr(w, http.StatusBadRequest, "invalid_request",
+				"previous_response_id not found or expired; resend the conversation history")
+			return
+		}
+		creq.continuationKey = contKey
+	}
 	model, key, res, aerr := s.prepareChat(r, creq)
 	if aerr != nil {
 		writeErr(w, aerr.Status, aerr.Code, aerr.Message)
@@ -403,11 +413,15 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 	r, cancel := s.bindChatContext(r, res)
 	defer cancel()
 	if creq.Stream {
+		var sink *responsesSink
 		s.runStreamChat(w, r, creq, model, key, func(st *sseStream) chatStreamSink {
-			sink := newResponsesSink(st, model)
+			sink = newResponsesSink(st, model)
 			sink.req = creq
 			return sink
 		})
+		if sink != nil && sink.completed && sink.id != "" {
+			s.responses.Put(sessionKeyScope(r), sink.id, key)
+		}
 		return
 	}
 	out, aerr := s.runBlocking(r.Context(), creq, model, key)
@@ -421,6 +435,9 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 	resp := responsesMessageResponse(model, out)
 	if rr.ParallelToolCalls != nil {
 		resp["parallel_tool_calls"] = *rr.ParallelToolCalls
+	}
+	if id, _ := resp["id"].(string); id != "" {
+		s.responses.Put(sessionKeyScope(r), id, key)
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -479,6 +496,7 @@ type responsesSink struct {
 	textIndex int
 	textBuf   strings.Builder
 	failed    bool
+	completed bool
 	failCode  string
 	failMsg   string
 }
@@ -641,6 +659,7 @@ func (rs *responsesSink) Finish(reason string) {
 		rs.send("response.failed", map[string]any{"response": resp})
 		return
 	}
+	rs.completed = true
 	rs.finalizeText()
 	resp := rs.snapshot("completed", rs.output)
 	var usage turnUsage

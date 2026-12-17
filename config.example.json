@@ -57,7 +57,10 @@
     "first_token_timeout": "45s",
     "first_token_by_model": {},
     "poll_stall_limit": 24,
-    "plain_text_directive": true
+    "plain_text_directive": true,
+    "prewarm_jams": 0,
+    "prewarm_model": "",
+    "usage_fetch_timeout": "1500ms"
   },
 
   "models": {

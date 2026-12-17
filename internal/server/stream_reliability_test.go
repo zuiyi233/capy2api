@@ -90,10 +90,10 @@ func TestPartialResponsesFailure(t *testing.T) {
 		t.Fatal(body)
 	}
 }
-func TestUnsupportedContinuation(t *testing.T) {
-	_, err := responsesToChat(&responsesRequest{PreviousResponse: "missing", Input: []byte(`"continue"`)})
-	if err == nil {
-		t.Fatal("silently lost previous response")
+func TestPreviousResponseIDExtracted(t *testing.T) {
+	req, err := responsesToChat(&responsesRequest{PreviousResponse: "resp_123", Input: []byte(`"continue"`)})
+	if err != nil || req.previousResponseID != "resp_123" {
+		t.Fatalf("req=%+v err=%v", req, err)
 	}
 }
 

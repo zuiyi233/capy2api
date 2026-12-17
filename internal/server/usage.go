@@ -16,6 +16,11 @@ func (u *turnUsage) add(v *upstream.Usage) {
 	u.CacheWriteTokens += v.CacheWriteTokens
 	u.ReasoningTokens += v.ReasoningTokens
 }
+
+func (u turnUsage) empty() bool {
+	return u.InputTokens == 0 && u.OutputTokens == 0 && u.CacheReadTokens == 0 &&
+		u.CacheWriteTokens == 0 && u.ReasoningTokens == 0
+}
 func (u turnUsage) openAI(input, output string) map[string]any {
 	return map[string]any{input: u.InputTokens, output: u.OutputTokens, "total_tokens": u.InputTokens + u.OutputTokens, input + "_details": map[string]any{"cached_tokens": u.CacheReadTokens}, output + "_details": map[string]any{"reasoning_tokens": u.ReasoningTokens}}
 }

@@ -23,13 +23,14 @@ import (
 
 // Server wires the HTTP handlers.
 type Server struct {
-	cfg    *config.Config
-	pool   *pool.Pool
-	auth   *capyauth.Manager
-	client *upstream.Client
-	sess   *sessionStore
-	models *modelCache
-	keys   *keyGate
+	cfg       *config.Config
+	pool      *pool.Pool
+	auth      *capyauth.Manager
+	client    *upstream.Client
+	sess      *sessionStore
+	responses *responseStore
+	models    *modelCache
+	keys      *keyGate
 
 	// reqLog collects per-request metrics. Optional: nil disables tracing.
 	reqLog  *reqlog.Recorder
@@ -73,6 +74,7 @@ func New(cfg *config.Config, p *pool.Pool, auth *capyauth.Manager, client *upstr
 		auth:       auth,
 		client:     client,
 		sess:       newSessionStore(cfg.Pool.StickyTTL.Std(), cfg.Pool.SessionMax),
+		responses:  newResponseStore(cfg.Pool.StickyTTL.Std(), cfg.Pool.SessionMax*2),
 		models:     newModelCache(modelCacheTTL),
 		keys:       newKeyGate(cfg),
 		pubClients: map[string]*publicapi.Client{},
