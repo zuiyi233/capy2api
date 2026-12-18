@@ -157,11 +157,17 @@ func responsesToChat(rr *responsesRequest) (*chatRequest, error) {
 					req.Messages = append(req.Messages, chatMessage{Role: "assistant", ToolCalls: []messageToolCall{tc}, Content: jsonString("")})
 				}
 			case "function_call_output", "custom_tool_call_output":
-				out := responsesContentText(it.Output)
+				out, attachments := responsesContentParts(it.Output)
+				if out == "" && len(attachments) == 0 {
+					out = responsesContentText(it.Output)
+				}
+				images, files := splitAttachments(attachments)
 				req.Messages = append(req.Messages, chatMessage{
 					Role:       "tool",
 					ToolCallID: strings.TrimSpace(it.CallID),
 					Content:    jsonString(out),
+					Images:     images,
+					Files:      files,
 				})
 			case "reasoning", "item_reference":
 				// Reasoning items carry no Capy-side meaning and item_reference

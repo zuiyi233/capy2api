@@ -63,8 +63,10 @@ type chatRequest struct {
 	previousResponseID string
 	continuationKey    string
 	// Resolved once in prepareChat.
-	turnMedia  []resolvedMedia
-	mediaCache map[string][]uploadedTurnFile
+	turnMedia         []resolvedMedia
+	mediaCache        map[string][]uploadedTurnFile
+	historyMedia      []resolvedMedia
+	historyMediaReady bool
 	// streamingResponse is set by runStreamChat so the final usage backfill does
 	// not block the SSE terminal frame; the async cache collector handles it.
 	streamingResponse bool
@@ -430,6 +432,11 @@ func trailingToolResults(msgs []chatMessage) string {
 			continue
 		}
 		body := strings.TrimSpace(textContent(m.Content))
+		if body == "" {
+			if atts := messageAttachments(m); len(atts) > 0 {
+				body = attachmentSummary(atts)
+			}
+		}
 		if body == "" {
 			continue
 		}
@@ -1078,22 +1085,25 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 		return errors.New("account has no org")
 	}
 	var files []uploadedTurnFile
-	if len(req.turnMedia) > 0 && trailingToolResults(req.Messages) == "" {
-		cacheKey := acc.UID + "|" + acc.APIKey
+	uploadMediaCached := func(variant string, media []resolvedMedia) ([]uploadedTurnFile, error) {
+		if len(media) == 0 {
+			return nil, nil
+		}
+		cacheKey := acc.UID + "|" + acc.APIKey + "|" + variant
 		if req.mediaCache != nil {
-			files = req.mediaCache[cacheKey]
-		}
-		if len(files) == 0 {
-			var uerr error
-			files, uerr = s.uploadTurnMedia(ctx, acc.APIKey, req.turnMedia)
-			if uerr != nil {
-				return uerr
+			if cached := req.mediaCache[cacheKey]; len(cached) > 0 {
+				return cached, nil
 			}
-			if req.mediaCache == nil {
-				req.mediaCache = map[string][]uploadedTurnFile{}
-			}
-			req.mediaCache[cacheKey] = files
 		}
+		uploaded, uerr := s.uploadTurnMedia(ctx, acc.APIKey, media)
+		if uerr != nil {
+			return nil, uerr
+		}
+		if req.mediaCache == nil {
+			req.mediaCache = map[string][]uploadedTurnFile{}
+		}
+		req.mediaCache[cacheKey] = uploaded
+		return uploaded, nil
 	}
 
 	start := time.Now()
@@ -1315,6 +1325,12 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 			}
 			msg += turnConstraint
 		}
+		if note := attachmentAliasNote(req.turnMedia); note != "" {
+			if msg != "" {
+				msg += "\n\n"
+			}
+			msg += note
+		}
 		if len(msg) > limit {
 			return promptOverflow(limit)
 		}
@@ -1327,6 +1343,10 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 		// Subscribe the realtime listener in parallel (announced earlier). Do not block
 		// SendMessage on the subscribe ack by default: the turn-start happens ~1.5s
 		// after the message is posted, so waiting here only adds setup latency.
+		files, err = uploadMediaCached("turn", req.turnMedia)
+		if err != nil {
+			return err
+		}
 		waitRealtimeReady(jamID)
 		sentID, err = s.sendTurnMessage(ctx, acc, jwt, org, jamID, msg, model, files)
 		if err != nil {
@@ -1359,6 +1379,17 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 		fullPrompt, buildErr := checkedTranscript(req.Messages, fullDirective, limit)
 		if buildErr != nil {
 			return buildErr
+		}
+		freshMedia := s.freshJamMedia(ctx, req)
+		if note := attachmentAliasNote(freshMedia); note != "" {
+			fullPrompt += "\n\n" + note
+			if len(fullPrompt) > limit {
+				return promptOverflow(limit)
+			}
+		}
+		files, err = uploadMediaCached("fresh", freshMedia)
+		if err != nil {
+			return err
 		}
 		if pre := s.takePrewarm(acc, org, model); pre != nil {
 			// A prewarmed blank jam has one automatic assistant turn already
@@ -1449,8 +1480,10 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 						req.usage.add(u)
 					}
 				} else if req.wantStreamUsage {
-					if u := s.fetchTurnUsageBounded(ctx, streamingUsageWait, jwt, org, jamID, collectBefore, start); u != nil {
-						req.usage.add(u)
+					if wait := s.streamingUsageWaitFor(model); wait > 0 {
+						if u := s.fetchTurnUsageBounded(ctx, wait, jwt, org, jamID, collectBefore, start); u != nil {
+							req.usage.add(u)
+						}
 					}
 				}
 			}

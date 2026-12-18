@@ -93,15 +93,7 @@ func streamErrorInfo(err error) (code, msg string) {
 // model restriction, model catalogue check, and sticky-session selection.
 func (s *Server) prepareChat(r *http.Request, req *chatRequest) (model, key string, res *sessionResolution, aerr *apiError) {
 	tr := traceFrom(r.Context())
-	media, merr := s.prepareTurnMedia(r.Context(), req)
-	if merr != nil {
-		if tr != nil {
-			tr.setError("invalid_request")
-		}
-		return "", "", nil, &apiError{Status: http.StatusBadRequest, Code: "invalid_request", Message: merr.Error()}
-	}
-	req.turnMedia = media
-	if strings.TrimSpace(lastUserText(req.Messages)) == "" && len(media) == 0 && trailingToolResults(req.Messages) == "" {
+	if strings.TrimSpace(lastUserText(req.Messages)) == "" && len(turnAttachments(req.Messages)) == 0 && trailingToolResults(req.Messages) == "" {
 		if tr != nil {
 			tr.setError("invalid_request")
 		}
@@ -155,6 +147,16 @@ func (s *Server) prepareChat(r *http.Request, req *chatRequest) (model, key stri
 			Message: fmt.Sprintf("model %q is not served by this gateway; it only proxies the ad-supported free models", model),
 		}
 	}
+	// Attachment resolution performs network fetches and base64 decoding, so it
+	// runs only after all cheap authorization/model/tool validation succeeds.
+	media, merr := s.prepareTurnMedia(r.Context(), req)
+	if merr != nil {
+		if tr != nil {
+			tr.setError("invalid_request")
+		}
+		return "", "", nil, &apiError{Status: http.StatusBadRequest, Code: "invalid_request", Message: merr.Error()}
+	}
+	req.turnMedia = media
 	req.cachedDirective = s.directiveFor(req)
 	res = s.resolveSession(r, req)
 	if tr != nil {

@@ -46,9 +46,15 @@ type Server struct {
 
 	// Realtime diagnostics. Slow drops are counted process-wide via a hub
 	// callback so the counter never decreases when a hub is recreated.
-	realtimeSlowDrops    atomic.Uint64
-	realtimeResubscribes atomic.Uint64
-	invalidToolCalls     atomic.Uint64
+	realtimeSlowDrops         atomic.Uint64
+	realtimeResubscribes      atomic.Uint64
+	realtimeSubscribeRetries  atomic.Uint64
+	realtimeSubscribeTimeouts atomic.Uint64
+	realtimeUnsubscribes      atomic.Uint64
+	realtimeUnsubscribeErrors atomic.Uint64
+	realtimeLimitRejects      atomic.Uint64
+	invalidToolCalls          atomic.Uint64
+	cacheCollectorDrops       atomic.Uint64
 
 	// Model refresh single-flight state.
 	refreshMu  sync.Mutex
@@ -63,8 +69,9 @@ type Server struct {
 
 	// cacheMu guards asynchronous prompt-cache/context aggregates fed by the
 	// post-turn collector.
-	cacheMu sync.Mutex
-	cache   cacheAggregator
+	cacheMu           sync.Mutex
+	cache             cacheAggregator
+	cacheCollectorSem chan struct{}
 
 	// Persistent realtime hubs, one per account, shared across requests.
 	rtMu   sync.Mutex
@@ -80,20 +87,21 @@ type Server struct {
 // New builds a Server.
 func New(cfg *config.Config, p *pool.Pool, auth *capyauth.Manager, client *upstream.Client) *Server {
 	s := &Server{
-		cfg:        cfg,
-		pool:       p,
-		auth:       auth,
-		client:     client,
-		sess:       newSessionStore(cfg.Pool.StickyTTL.Std(), cfg.Pool.SessionMax),
-		responses:  newResponseStore(cfg.Pool.StickyTTL.Std(), cfg.Pool.SessionMax*2),
-		models:     newModelCache(modelCacheTTL),
-		keys:       newKeyGate(cfg),
-		pubClients: map[string]*pubClientEntry{},
-		rtHubs:     map[string]*realtime.Hub{},
-		pwJams:     map[string][]prewarmJam{},
-		pwCreating: map[string]bool{},
-		pwSeen:     map[string]bool{},
-		createdAt:  time.Now(),
+		cfg:               cfg,
+		pool:              p,
+		auth:              auth,
+		client:            client,
+		sess:              newSessionStore(cfg.Pool.StickyTTL.Std(), cfg.Pool.SessionMax),
+		responses:         newResponseStore(cfg.Pool.StickyTTL.Std(), cfg.Pool.SessionMax*2),
+		models:            newModelCache(modelCacheTTL),
+		keys:              newKeyGate(cfg),
+		pubClients:        map[string]*pubClientEntry{},
+		rtHubs:            map[string]*realtime.Hub{},
+		pwJams:            map[string][]prewarmJam{},
+		pwCreating:        map[string]bool{},
+		pwSeen:            map[string]bool{},
+		createdAt:         time.Now(),
+		cacheCollectorSem: make(chan struct{}, maxCacheCollectors),
 	}
 	if cfg.Pool.SessionPersist && cfg.DataDir != "" {
 		s.sess.SetPersistPath(filepath.Join(cfg.DataDir, "sessions.json"))

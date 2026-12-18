@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"log"
+	"strings"
 	"time"
 
 	"capy2api/internal/upstream"
@@ -21,10 +22,35 @@ const (
 	// race has time to settle without extending the total usage_fetch_timeout
 	// budget beyond 4s.
 	usageFetchRetryDelay = 200 * time.Millisecond
-	// streamingUsageWait bounds the synchronous usage lookup placed before a
-	// streaming terminal frame when the client asked for usage.
-	streamingUsageWait = 350 * time.Millisecond
 )
+
+// streamingUsageWaitFor returns the synchronous usage backfill wait for model.
+// Zero disables the pre-terminal wait; the async cache collector still fills
+// usage for metrics after the stream completes.
+func (s *Server) streamingUsageWaitFor(model string) time.Duration {
+	if s == nil || s.cfg == nil {
+		return 0
+	}
+	bestPrefix := -1
+	var override time.Duration
+	for prefix, d := range s.cfg.Upstream.StreamingUsageWaitByModel {
+		if strings.HasPrefix(model, prefix) && len(prefix) > bestPrefix {
+			bestPrefix = len(prefix)
+			override = d.Std()
+			if override < 0 {
+				override = 0
+			}
+		}
+	}
+	if bestPrefix >= 0 {
+		return override
+	}
+	wait := s.cfg.Upstream.StreamingUsageWait.Std()
+	if wait < 0 {
+		return 0
+	}
+	return wait
+}
 
 // fetchTurnUsage reads the committed assistant event from the app API when
 // the public SSE stream did not carry token usage. It is bounded by

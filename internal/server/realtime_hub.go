@@ -28,6 +28,17 @@ func (s *Server) realtimeHub(acc *store.Account) *realtime.Hub {
 		return s.auth.SessionJWT(ctx, acc.UID, acc.SessionID, acc.ClientJWT)
 	})
 	h.SetOnSlowDrop(func() { s.realtimeSlowDrops.Add(1) })
+	h.SetCallbacks(realtime.HubCallbacks{
+		OnSubscribeRetry:   func() { s.realtimeSubscribeRetries.Add(1) },
+		OnSubscribeTimeout: func() { s.realtimeSubscribeTimeouts.Add(1) },
+		OnUnsubscribe: func(err error) {
+			s.realtimeUnsubscribes.Add(1)
+			if err != nil {
+				s.realtimeUnsubscribeErrors.Add(1)
+			}
+		},
+		OnLimitReject: func() { s.realtimeLimitRejects.Add(1) },
+	})
 	s.rtHubs[acc.UID] = h
 	return h
 }

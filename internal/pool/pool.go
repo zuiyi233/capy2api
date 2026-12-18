@@ -11,6 +11,7 @@
 package pool
 
 import (
+	"container/list"
 	"context"
 	"crypto/rand"
 	"errors"
@@ -596,7 +597,8 @@ type Pool struct {
 	// Prefix-level cache affinity: model + system/tool directive fingerprint ->
 	// account that recently observed a fresh-turn prompt cache hit for it.
 	// Bounded map with TTL; protected by p.mu.
-	affinity             map[string]affinityRecord
+	affinity             map[string]*affinityRecord
+	affinityOrder        *list.List
 	cacheAffinityHits    atomic.Uint64
 	cacheAffinityLookups atomic.Uint64
 }
@@ -609,6 +611,7 @@ const (
 type affinityRecord struct {
 	uid       string
 	expiresAt time.Time
+	elem      *list.Element
 }
 
 type waiter struct {
@@ -616,7 +619,9 @@ type waiter struct {
 }
 
 type scored struct {
-	e *Entry
+	e        *Entry
+	inFlight int
+	limit    int
 }
 
 // Lease pairs a picked entry with a Release func.
@@ -679,12 +684,13 @@ func (l *Lease) Release() {
 // New builds an empty pool.
 func New(cfg *config.Config) *Pool {
 	return &Pool{
-		cfg:      cfg,
-		entries:  map[string]*Entry{},
-		rrCursor: map[string]int{},
-		device:   map[string]bool{},
-		affinity: map[string]affinityRecord{},
-		wakeCh:   make(chan struct{}),
+		cfg:           cfg,
+		entries:       map[string]*Entry{},
+		rrCursor:      map[string]int{},
+		device:        map[string]bool{},
+		affinity:      map[string]*affinityRecord{},
+		affinityOrder: list.New(),
+		wakeCh:        make(chan struct{}),
 	}
 }
 
@@ -1087,27 +1093,63 @@ func (p *Pool) AcquireModel(ctx context.Context, tried []string, wantOrg, wantMo
 	return p.AcquireModelPreferred(ctx, tried, wantOrg, wantModel, "")
 }
 
+func (p *Pool) removeAffinityLocked(key string) {
+	rec := p.affinity[key]
+	if rec == nil {
+		return
+	}
+	if rec.elem != nil && p.affinityOrder != nil {
+		p.affinityOrder.Remove(rec.elem)
+		rec.elem = nil
+	}
+	delete(p.affinity, key)
+}
+
+func (p *Pool) pruneExpiredAffinityLocked(now time.Time) {
+	for k, rec := range p.affinity {
+		if rec == nil || !now.Before(rec.expiresAt) {
+			p.removeAffinityLocked(k)
+		}
+	}
+}
+
 // RecordCacheAffinity remembers that uid recently observed a prompt cache hit
-// for prefixKey (model + system/tool directive fingerprint).
+// for prefixKey (model + system/tool directive fingerprint). The table is a
+// strict LRU bounded to cacheAffinityMaxEntries entries with a rolling TTL.
 func (p *Pool) RecordCacheAffinity(prefixKey, uid string) {
 	if p == nil || prefixKey == "" || uid == "" {
 		return
 	}
 	now := time.Now()
 	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.affinity == nil {
+		p.affinity = map[string]*affinityRecord{}
+	}
+	if p.affinityOrder == nil {
+		p.affinityOrder = list.New()
+	}
+	if rec := p.affinity[prefixKey]; rec != nil {
+		rec.uid = uid
+		rec.expiresAt = now.Add(cacheAffinityTTL)
+		if rec.elem != nil {
+			p.affinityOrder.MoveToBack(rec.elem)
+		}
+		return
+	}
 	if len(p.affinity) >= cacheAffinityMaxEntries {
-		for k, rec := range p.affinity {
-			if !now.Before(rec.expiresAt) {
-				delete(p.affinity, k)
+		p.pruneExpiredAffinityLocked(now)
+	}
+	if len(p.affinity) >= cacheAffinityMaxEntries {
+		if front := p.affinityOrder.Front(); front != nil {
+			if key, ok := front.Value.(string); ok {
+				p.removeAffinityLocked(key)
 			}
 		}
-		// Still full: evict one arbitrary expired/old entry deterministically.
-		if len(p.affinity) >= cacheAffinityMaxEntries {
-			delete(p.affinity, prefixKey)
-		}
 	}
-	p.affinity[prefixKey] = affinityRecord{uid: uid, expiresAt: now.Add(cacheAffinityTTL)}
-	p.mu.Unlock()
+	rec := &affinityRecord{uid: uid, expiresAt: now.Add(cacheAffinityTTL)}
+	rec.elem = p.affinityOrder.PushBack(prefixKey)
+	p.affinity[prefixKey] = rec
 }
 
 // CacheAffinityUID returns the remembered account for prefixKey, or "".
@@ -1119,12 +1161,15 @@ func (p *Pool) CacheAffinityUID(prefixKey string) string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	rec, ok := p.affinity[prefixKey]
-	if !ok {
+	if !ok || rec == nil {
 		return ""
 	}
 	if !now.Before(rec.expiresAt) {
-		delete(p.affinity, prefixKey)
+		p.removeAffinityLocked(prefixKey)
 		return ""
+	}
+	if rec.elem != nil && p.affinityOrder != nil {
+		p.affinityOrder.MoveToBack(rec.elem)
 	}
 	return rec.uid
 }
@@ -1457,13 +1502,14 @@ func (p *Pool) tryAcquireLocked(tried []string, wantOrg, wantModel, preferUID, a
 			continue
 		}
 		limit := e.effectiveLimitLocked(p.cfg.Pool.MaxInFlight)
-		atCap := limit > 0 && e.inFlight >= limit
+		inFlight := e.inFlight
+		atCap := limit > 0 && inFlight >= limit
 		e.mu.Unlock()
 		if atCap {
 			full = true
 			continue
 		}
-		live = append(live, &scored{e})
+		live = append(live, &scored{e: e, inFlight: inFlight, limit: limit})
 	}
 	if len(live) == 0 {
 		if full {
@@ -1483,12 +1529,16 @@ func (p *Pool) tryAcquireLocked(tried []string, wantOrg, wantModel, preferUID, a
 		}
 	}
 	if picked == nil && affinityUID != "" {
+		var cand *scored
 		for _, s := range live {
 			if s.e.Acc.UID == affinityUID {
-				picked = s.e
-				viaAffinity = true
+				cand = s
 				break
 			}
+		}
+		if cand != nil && p.affinityLoadAcceptable(cand, live) {
+			picked = cand.e
+			viaAffinity = true
 		}
 	}
 	if picked == nil {
@@ -1510,6 +1560,37 @@ func (p *Pool) tryAcquireLocked(tried []string, wantOrg, wantModel, preferUID, a
 
 	lease := p.leaseEntryLocked(picked, now)
 	return lease, pickOK
+}
+
+// affinityLoadAcceptable keeps prefix affinity from hot-spotting one account:
+// when the remembered account is already approaching its concurrency budget
+// and another live account has substantial headroom, fall back to normal
+// capacity-aware selection.
+func (p *Pool) affinityLoadAcceptable(cand *scored, live []*scored) bool {
+	if cand == nil || len(live) <= 1 {
+		return true
+	}
+	if cand.inFlight == 0 {
+		return true
+	}
+	for _, other := range live {
+		if other == cand {
+			continue
+		}
+		if cand.limit > 0 {
+			// Prefer cache affinity while the projected load stays below 75% of
+			// the cap; beyond that let an account with more headroom win.
+			if (cand.inFlight+1)*4 > cand.limit*3 {
+				otherLimit := other.limit
+				if otherLimit <= 0 || (other.inFlight+1)*4 <= otherLimit*3 {
+					return false
+				}
+			}
+		} else if cand.inFlight >= 2 && other.inFlight*2 < cand.inFlight {
+			return false
+		}
+	}
+	return true
 }
 
 func (p *Pool) release(l *Lease) {

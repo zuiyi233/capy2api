@@ -1052,3 +1052,73 @@ Capy agent 的内置工具与 OpenAI 客户端 `tools` 不是同一体系，因�
     healthz `2/2` 设备在线，config 保持 `capy2api:capy2api 600`；旧回归 `verify_auditfix2.py pre/post` 全通过，
     `verify_audit2_new.py` 全通过（Chat HTML、Chat SVG 图片、Anthropic HTML document、Responses PDF 附件均 200 且
     usage 非零，`file_id` 明确 400，HTML 伪装图片 400，新指标齐全）；无 error/panic/timeout 日志。
+
+### 11.12 2026-12-18 三轮审计加固（10 项）
+
+1. **缓存亲和表与容量感知选号**：缓存亲和表改为严格上限 + LRU/TTL 淘汰（不会无限增长），
+   `AcquireModelPinnedAffinity` 在选择账号时结合负载/容量状态，避免软亲和把请求压到满载账号。
+2. **API Key 热更新与配置保存**：面板保存命名 key 时重建 `keyGate` 保留已有 `keyState` 运行态
+   （RPM/并发桶、计数不丢）；`Config.Save` 保存前执行 `ValidateAPIKeys`；面板保存失败同时回滚
+   配置快照与运行时 key 表，查询/保存互不撕裂。
+3. **附件预算前置与真去重**：data URI 解码前按 `DecodedLen` 预检预算，流式累计总量限制，单轮
+   共享预算与解析并发控制；同内容附件按 `mediaType+sha256` 去重但保留全部**文件名别名**与出现次数，
+   上游上传复用同一 FileID 且只 declare/PUT 一次。Capy 会以 400 拒绝同一条消息 `files` 数组中重复的
+   `fileId`，因此最终只发送唯一文件引用，别名与出现次数改由提示词中的
+   `[Attachment note: identical attachments were deduplicated; ...]` 传递（`attachmentAliasNote`）。
+4. **跨轮与跨协议附件还原**：历史轮附件在重建 jam、换号或 compaction 时按配额重传（跳过失效链接并
+   按 `freshJamMedia` 缓存顺序）；支持 Anthropic `tool_result` 内嵌图片/文档、`document source.type=content`、
+   Responses `function_call_output` 内嵌 `input_image`/`input_file`；修复仅含 tool 消息（无 user 消息）续轮时
+   `turnAttachments` 丢失尾部附件的问题。
+5. **非附件校验前移**：模型解析、模型白名单、命名 API Key 的 `models` 限制、`tool_choice`/工具定义、
+   基础消息校验在附件解析/下载之前执行；非法模型/Key 模型限制返回 403，非法工具策略返回 400，
+   不再触发附件 URL 请求或大文件解码。
+6. **Responses 持久化备份恢复**：损坏主文件隔离后回退 `.bak`，修复“加载损坏主文件后保存覆盖 `.bak`”
+   的问题；支持“恢复 → 保存 → 再次损坏”循环；临时文件 0600 + fsync + rename，旧主文件保留为备份。
+7. **Prometheus 累计与窗口分离**：`capy2api_*_total` 改为进程生命周期单调计数器（基于 `reqlog.Lifetime`，
+   含按 key 的 `capy2api_key_completed_total`），窗口统计只用于 `/status` 与 `_window`/gauge 指标；
+   窗口滚动不再让 `_total` 下降。
+8. **Realtime Hub 订阅生命周期治理**：上游退订延迟发送并设 grace 窗口，grace 内重新订阅直接复用现有
+   上游订阅（不重复 subscribe/unsubscribe）；新增 per-jam/total 订阅表上限、subscribe 重试/超时/退订失败/
+   限流拒绝指标（`capy2api_realtime_subscribe_retries_total`、`_subscribe_timeouts_total`、
+   `_unsubscribes_total`、`_unsubscribe_errors_total`、`_subscription_limit_rejects_total`）；
+   Close/定时器退出清理 `unsubTimers` 且不再发上游退订。
+9. **附件 MIME 规范化**：按声明 MIME / Magic 嗅探 / 扩展名优先级解析；JSON/Markdown/CSV 等文本格式不再被
+   误判为通用 `text/plain`；图片块严格校验真实字节（SVG 必须为合法根 `<svg>`，HTML 伪装仍 400）；
+   声明 MIME 去参数并做 token 校验防 header 注入。
+10. **流式尾部延迟与线上验证面**：
+    - `upstream.streaming_usage_wait`（默认 `0`，移除原先硬编码的 350ms 终态前同步等待）与
+      `upstream.streaming_usage_wait_by_model`（最长前缀匹配，负值归一为 0）；`wait=0` 时流式终态前
+      跳过同步 usage 回填，仍由异步 collector 补记。
+    - `collectTurnCache` 后台并发限制为 8，满时计数 `cache_collector_skipped_total` 并跳过；
+      `/status.stream_diagnostics` 与 Prometheus `capy2api_cache_collector_skipped_total` 暴露。
+    - 新增测试 `internal/server/r3_audit_test.go`（预算/MIME/去重别名、Anthropic/Responses 嵌套与 tool-only
+      续轮、历史附件重建、`uploadTurnMedia` 唯一引用与别名说明、Responses 多轮 corrupt 恢复与备份保护、lifetime
+      计数器跨窗口滚动、校验前移零附件请求、`streamingUsageWaitFor` 覆盖与 collector 饱和计数）及
+      `internal/realtime/hub_lifecycle_test.go`（延迟退订/grace 复用、subscribe 超时、订阅上限、Close 清理）。
+    - 162 线上部署与验收：首版 `dist/capy2api-linux-amd64-audit3`（9,363,616B，SHA256
+      `08c3193230b0aeaf5ceea817dd8fc646447f58eddef5fd1ca5d54a8ae8af8a51`）部署后线上验证发现同内容
+      不同文件名附件虽只上传一次，但重复 fileId 描述被 Capy 以 400 拒绝（流式 HTTP 200 内实际为 SSE error
+      frame）；修复后最终部署 `dist/capy2api-linux-amd64-audit3b`（9,371,808B，SHA256
+      `1B2205D5627979B6BE35370E720F3DB79064D7DC260EFB3679D4B49344DAE3E0`），备份仍保留
+      `capy2api.bak-20261218-pre-audit3` 与 `config.json.bak-20261218-pre-audit3`；
+      `verify_audit3.py`（已加“流内必须实际出现 OK 且无 error 字段”校验）线上全通过：`/healthz`
+      双设备在线、`/status` 401/200 脱敏、新指标齐全、Chat/Anthropic 流式 200、HTML 附件 200、同内容
+      `a.csv`/`b.csv` 别名请求 200 且返回 `OK`（4.69s）、HTML 伪装 400、`file_id` 400；面板创建
+      `a3-lim-*`/`a3-rpm-*`/`a3-conc-*` 三个命名 key 并热生效（列表脱敏、重复名/保留名 `default` 400、
+      非法保存后运行态 key 仍可用）；命名 key 模型限制 403 且 0.00s 内未触发附件下载、非法 `tool_choice` 400；
+      RPM=1 第二次 429 `rate_limit_exceeded`、`max_concurrent=1` 并发第二请求 429 `concurrency_limit_exceeded`；
+      Responses `previous_response_id` 跨 key scope 400、同 key 续聊 200；`/metrics` 出现命名 key lifetime
+      计数且请求完成总数由 2 增至 18；`finally` 恢复 `api_keys=[]` 后命名 key 401、master 200、磁盘配置无
+      `api_keys`；`journalctl` 复查无 error/exchange failed/panic/timeout/diverged。
+    - 同轮发现并修复 162 运维配置问题：`/opt/capy2api` 为 root 所有且 systemd 仅把 `config.json` 单文件列
+      入 `ReadWritePaths`，导致原子保存创建 `.config-*.tmp` 报 `read-only file system`；已 chown
+      `capy2api:capy2api /opt/capy2api` 并新增 drop-in
+      `/etc/systemd/system/capy2api.service.d/20-panel-config-write.conf`（`ReadWritePaths=/opt/capy2api`），
+      重启后命名 key 保存/恢复成功。面板保存后 `config.json` 会写出展开默认值后的完整配置（约 2.4KB，
+      保持 `capy2api:capy2api 600`，`api_keys` 为空）。
+
+**限制/说明**：公开 SSE 在最后一个正文增量后仍约有 0.5–1.0s 的上游终态确认延迟（线上多次实测 Anthropic 流
+`content_block_delta -> message_stop` 约 494–1049ms），移除的是网关额外 350ms usage 等待，无法消除上游终态延迟；
+默认 `streaming_usage_wait=0` 时若上游流内无 usage，客户端流内 usage 可能为 0（异步日志/指标仍补记）；
+`realtime/hub.go` 延迟退订在持锁路径写上游 subscribe/unsubscribe（单测通过，未做高并发压测）；
+附件超大文件边界（20MB/40MB）仍仅单测；全量 `go test -race ./...` 已在本地通过。

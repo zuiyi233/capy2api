@@ -35,6 +35,23 @@ func TestValidateAPIKeys(t *testing.T) {
 	}
 }
 
+func TestConfigSaveRejectsInvalidAPIKeys(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	cfg := Defaults()
+	cfg.APIKey = "master"
+	cfg.APIKeys = []APIKeySpec{{Name: "default", Key: "other"}}
+	if err := cfg.Save(path); err == nil {
+		t.Fatal("Save accepted invalid api_keys")
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("invalid config was written: %v", err)
+	}
+	cfg.APIKeys = []APIKeySpec{{Name: "client", Key: "named"}}
+	if err := cfg.Save(path); err != nil {
+		t.Fatalf("valid config Save: %v", err)
+	}
+}
+
 func TestConfigLoadRejectsInvalidAPIKeysAndNilSave(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.json")

@@ -1027,11 +1027,11 @@ func (p *Panel) saveKeys(w http.ResponseWriter, r *http.Request) {
 	defer p.saveMu.Unlock()
 	existing := map[string]string{}
 	for _, sp := range p.d.Keys.APIKeys() {
-		existing[sp.Name] = sp.Key
+		existing[strings.ToLower(strings.TrimSpace(sp.Name))] = sp.Key
 	}
 	for i := range req.Keys {
 		if strings.TrimSpace(req.Keys[i].Key) == "" {
-			req.Keys[i].Key = existing[strings.TrimSpace(req.Keys[i].Name)]
+			req.Keys[i].Key = existing[strings.ToLower(strings.TrimSpace(req.Keys[i].Name))]
 		}
 	}
 	prevKeys := p.d.Cfg.APIKeysSnapshot()

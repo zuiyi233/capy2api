@@ -190,6 +190,15 @@ type Config struct {
 		// short 1.5s cap intermittently produced 0/0 usage; 4s covers the
 		// observed tail without holding a response indefinitely.
 		UsageFetchTimeout Duration `json:"usage_fetch_timeout,omitempty"`
+		// StreamingUsageWait bounds the synchronous usage lookup placed before a
+		// streaming terminal frame when a client requested usage (OpenAI
+		// include_usage, Anthropic message_delta, Responses response.completed).
+		// 0 (the default) removes this tail-latency wait; the post-turn cache
+		// collector still records usage asynchronously.
+		StreamingUsageWait Duration `json:"streaming_usage_wait,omitempty"`
+		// StreamingUsageWaitByModel overrides StreamingUsageWait by model id or
+		// prefix; the longest matching prefix wins.
+		StreamingUsageWaitByModel map[string]Duration `json:"streaming_usage_wait_by_model,omitempty"`
 	} `json:"upstream"`
 
 	Models struct {
@@ -487,6 +496,7 @@ func Defaults() *Config {
 	c.Upstream.CompactRotateTokens = 0
 	c.Upstream.PrewarmJams = 0
 	c.Upstream.UsageFetchTimeout = Duration(4 * time.Second)
+	c.Upstream.StreamingUsageWait = Duration(0)
 	// This gateway exists to expose Capy's free tiers, so the restriction is on
 	// by default.
 	c.Models.AdsOnly = true
@@ -553,6 +563,10 @@ func (c *Config) Save(path string) error {
 	c.saveMu.Lock()
 	defer c.saveMu.Unlock()
 	c.mu.RLock()
+	if _, err := ValidateAPIKeys(c.APIKey, c.APIKeys); err != nil {
+		c.mu.RUnlock()
+		return fmt.Errorf("refusing to save invalid api_keys: %w", err)
+	}
 	b, err := json.MarshalIndent(c, "", "  ")
 	c.mu.RUnlock()
 	if err != nil {

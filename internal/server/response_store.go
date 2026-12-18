@@ -241,6 +241,35 @@ type persistedResponseTable struct {
 	Entries []persistedResponseEntry `json:"entries"`
 }
 
+// responseSnapshotStatus classifies an on-disk snapshot file.
+func responseSnapshotStatus(path string) (exists, valid bool) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return !errors.Is(err, os.ErrNotExist), false
+	}
+	var tbl persistedResponseTable
+	if json.Unmarshal(b, &tbl) != nil {
+		return true, false
+	}
+	return true, true
+}
+
+// quarantineCorruptResponseSnapshot moves a corrupt primary snapshot aside so
+// it can never overwrite a healthy .bak on the next save and so operators can
+// inspect it. Missing files are ignored.
+func quarantineCorruptResponseSnapshot(path string) {
+	if _, err := os.Stat(path); err != nil {
+		return
+	}
+	dst := fmt.Sprintf("%s.corrupt-%d", path, time.Now().UTC().UnixNano())
+	if err := os.Rename(path, dst); err != nil {
+		log.Printf("responses: quarantine corrupt %s: %v", path, err)
+		return
+	}
+	syncDirBestEffort(filepath.Dir(path))
+	log.Printf("responses: quarantined corrupt snapshot %s -> %s", path, dst)
+}
+
 // readResponseSnapshot parses path, falling back to path+".bak" when the
 // primary snapshot is missing or corrupt.
 func readResponseSnapshot(path string) (entries []persistedResponseEntry, fromBackup bool, err error) {
@@ -303,6 +332,11 @@ func (s *responseStore) SetPersistPath(path string) {
 		}
 		return
 	}
+	if fromBackup {
+		if exists, valid := responseSnapshotStatus(path); exists && !valid {
+			quarantineCorruptResponseSnapshot(path)
+		}
+	}
 	now := s.now()
 	entries := filterLiveEntries(raw, now)
 	s.mu.Lock()
@@ -353,6 +387,11 @@ func (s *responseStore) LoadFromFile(path string) error {
 	raw, fromBackup, err := readResponseSnapshot(path)
 	if err != nil {
 		return err
+	}
+	if fromBackup {
+		if exists, valid := responseSnapshotStatus(path); exists && !valid {
+			quarantineCorruptResponseSnapshot(path)
+		}
 	}
 	now := s.now()
 	entries := filterLiveEntries(raw, now)
@@ -440,10 +479,17 @@ func syncDirBestEffort(dir string) {
 }
 
 // backupResponseSnapshot copies the current snapshot to path+".bak" using a
-// unique temp file. Failure is best effort and never aborts the main save.
+// unique temp file. It only rotates a primary file that parses as a valid
+// snapshot, so a corrupt primary recovered from .bak can never overwrite the
+// healthy backup. Failure is best effort and never aborts the main save.
 func backupResponseSnapshot(path string) {
 	old, err := os.ReadFile(path)
 	if err != nil {
+		return
+	}
+	var tbl persistedResponseTable
+	if err := json.Unmarshal(old, &tbl); err != nil {
+		log.Printf("responses: skip backup of corrupt primary %s: %v", path, err)
 		return
 	}
 	dir := filepath.Dir(path)
@@ -510,7 +556,13 @@ func (s *responseStore) SaveToFile(path string) error {
 		s.setSaveError(err)
 		return err
 	}
-	backupResponseSnapshot(path)
+	if exists, valid := responseSnapshotStatus(path); exists {
+		if valid {
+			backupResponseSnapshot(path)
+		} else {
+			quarantineCorruptResponseSnapshot(path)
+		}
+	}
 	if err := os.Rename(tmp, path); err != nil {
 		_ = os.Remove(tmp)
 		s.setSaveError(err)

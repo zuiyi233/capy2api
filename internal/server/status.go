@@ -76,11 +76,17 @@ func (s *Server) baseStatusSnapshot(healthy, online, known int, accounts any, ke
 		"keys":                 keysInfo,
 		"rotations_total":      s.rotations.Load(),
 		"stream_diagnostics": map[string]any{
-			"divergences_total":         s.streamDivergences.Load(),
-			"single_block_turns":        s.streamSingleBlocks.Load(),
-			"realtime_slow_drops_total": s.realtimeSlowDrops.Load(),
-			"realtime_resubscribes":     s.realtimeResubscribes.Load(),
-			"invalid_tool_calls_total":  s.invalidToolCalls.Load(),
+			"divergences_total":                 s.streamDivergences.Load(),
+			"single_block_turns":                s.streamSingleBlocks.Load(),
+			"realtime_slow_drops_total":         s.realtimeSlowDrops.Load(),
+			"realtime_resubscribes":             s.realtimeResubscribes.Load(),
+			"realtime_subscribe_retries_total":  s.realtimeSubscribeRetries.Load(),
+			"realtime_subscribe_timeouts_total": s.realtimeSubscribeTimeouts.Load(),
+			"realtime_unsubscribes_total":       s.realtimeUnsubscribes.Load(),
+			"realtime_unsubscribe_errors_total": s.realtimeUnsubscribeErrors.Load(),
+			"realtime_limit_rejects_total":      s.realtimeLimitRejects.Load(),
+			"cache_collector_skipped_total":     s.cacheCollectorDrops.Load(),
+			"invalid_tool_calls_total":          s.invalidToolCalls.Load(),
 		},
 	}
 	if redact {
@@ -254,6 +260,7 @@ func (s *Server) renderMetrics() string {
 	counter("capy2api_context_warnings_total", "Turns over the context warning threshold.", uint64(cs.ContextWarnings))
 	counter("capy2api_context_rotations_total", "Sessions scheduled for context-threshold rotation.", uint64(cs.ContextRotations))
 	counter("capy2api_cache_collector_failures_total", "Post-turn cache metric collection failures.", cs.Failures)
+	counter("capy2api_cache_collector_skipped_total", "Post-turn cache collectors skipped because the concurrency limit was saturated.", s.cacheCollectorDrops.Load())
 	if len(cs.IdleBuckets) > 0 {
 		familyGauge("capy2api_idle_cache_hit_rate", "Observed cache hit rate by idle gap before the turn.")
 		buckets := make([]string, 0, len(cs.IdleBuckets))
@@ -278,6 +285,11 @@ func (s *Server) renderMetrics() string {
 	gauge("capy2api_realtime_subscriptions", "Active realtime jam subscriptions.", float64(subs))
 	counter("capy2api_realtime_slow_subscriber_drops_total", "Slow realtime subscribers dropped instead of blocking the hub.", s.realtimeSlowDrops.Load())
 	counter("capy2api_realtime_resubscribes_total", "Realtime subscription retries after subscription loss.", s.realtimeResubscribes.Load())
+	counter("capy2api_realtime_subscribe_retries_total", "Realtime subscribe frames retried before acknowledgement.", s.realtimeSubscribeRetries.Load())
+	counter("capy2api_realtime_subscribe_timeouts_total", "Realtime subscribe waits ended before acknowledgement.", s.realtimeSubscribeTimeouts.Load())
+	counter("capy2api_realtime_unsubscribes_total", "Delayed upstream realtime unsubscribes attempted.", s.realtimeUnsubscribes.Load())
+	counter("capy2api_realtime_unsubscribe_errors_total", "Delayed upstream realtime unsubscribes that failed to write.", s.realtimeUnsubscribeErrors.Load())
+	counter("capy2api_realtime_subscription_limit_rejects_total", "Realtime subscribe requests rejected by the local subscription table limit.", s.realtimeLimitRejects.Load())
 	counter("capy2api_stream_divergences_total", "Stream prefix divergences between realtime and public SSE.", s.streamDivergences.Load())
 	counter("capy2api_stream_single_block_turns_total", "Streaming turns whose visible content arrived as one block.", s.streamSingleBlocks.Load())
 	counter("capy2api_invalid_tool_calls_total", "Tool calls rejected as malformed upstream envelopes.", s.invalidToolCalls.Load())
@@ -348,89 +360,110 @@ func (s *Server) renderMetrics() string {
 	}
 
 	var rs reqlog.Snapshot
+	var lt reqlog.LifetimeStats
 	hasRS := s.reqLog != nil
 	if hasRS {
 		rs = s.reqLog.Snapshot()
+		lt = s.reqLog.Lifetime()
+		keyNames := make([]string, 0, len(lt.ByKey))
+		for name := range lt.ByKey {
+			keyNames = append(keyNames, name)
+		}
+		sort.Strings(keyNames)
+		if len(keyNames) > 0 {
+			familyCounter("capy2api_key_completed_total", "Completed requests per API key name (process lifetime).")
+			for _, name := range keyNames {
+				fmt.Fprintf(&b, "capy2api_key_completed_total{name=\"%s\"} %d\n", promEscapeLabel(name), lt.ByKey[name].Requests)
+			}
+		}
 		if len(rs.ByKey) > 0 {
 			names := make([]string, 0, len(rs.ByKey))
 			for name := range rs.ByKey {
 				names = append(names, name)
 			}
 			sort.Strings(names)
-			familyCounter("capy2api_key_completed_total", "Completed requests per API key name.")
-			for _, name := range names {
-				fmt.Fprintf(&b, "capy2api_key_completed_total{name=\"%s\"} %d\n", promEscapeLabel(name), rs.ByKey[name].Requests)
-			}
-			familyGauge("capy2api_key_success_rate", "Completed request success rate per API key name.")
+			familyGauge("capy2api_key_success_rate", "Completed request success rate per API key name (recent window).")
 			for _, name := range names {
 				fmt.Fprintf(&b, "capy2api_key_success_rate{name=\"%s\"} %g\n", promEscapeLabel(name), rs.ByKey[name].SuccessRate)
 			}
-			familyGauge("capy2api_key_avg_duration_ms", "Average duration per API key name.")
+			familyGauge("capy2api_key_avg_duration_ms", "Average duration per API key name (recent window).")
 			for _, name := range names {
 				fmt.Fprintf(&b, "capy2api_key_avg_duration_ms{name=\"%s\"} %g\n", promEscapeLabel(name), rs.ByKey[name].AvgDurationMs)
 			}
 		}
-		counter("capy2api_requests_completed_total", "Completed chat requests.", uint64(rs.Completed))
-		counter("capy2api_requests_succeeded_total", "Successful chat requests.", uint64(rs.Succeeded))
-		counter("capy2api_requests_failed_total", "Failed chat requests.", uint64(rs.Failed))
+		counter("capy2api_requests_completed_total", "Completed chat requests (process lifetime).", lt.Completed)
+		counter("capy2api_requests_succeeded_total", "Successful chat requests (process lifetime).", lt.Succeeded)
+		counter("capy2api_requests_failed_total", "Failed chat requests (process lifetime).", lt.Failed)
 		gauge("capy2api_in_flight_requests", "Chat requests in flight.", float64(rs.InFlight))
-		gauge("capy2api_request_duration_p50_ms", "Request duration p50.", rs.DurationP50Ms)
-		gauge("capy2api_request_duration_p95_ms", "Request duration p95.", rs.DurationP95Ms)
-		gauge("capy2api_ttfb_p50_ms", "Time to first byte p50.", rs.TTFP50Ms)
-		gauge("capy2api_ttfb_p95_ms", "Time to first byte p95.", rs.TTFP95Ms)
-		gauge("capy2api_ttft_p50_ms", "Time to first model output token p50.", rs.TTFTP50Ms)
-		gauge("capy2api_ttft_p95_ms", "Time to first model output token p95.", rs.TTFTP95Ms)
+		gauge("capy2api_requests_window_samples", "Requests currently held in the recent statistical window.", float64(len(rs.Recent)))
+		gauge("capy2api_request_duration_p50_ms", "Request duration p50 (recent window).", rs.DurationP50Ms)
+		gauge("capy2api_request_duration_p95_ms", "Request duration p95 (recent window).", rs.DurationP95Ms)
+		gauge("capy2api_ttfb_p50_ms", "Time to first byte p50 (recent window).", rs.TTFP50Ms)
+		gauge("capy2api_ttfb_p95_ms", "Time to first byte p95 (recent window).", rs.TTFP95Ms)
+		gauge("capy2api_ttft_p50_ms", "Time to first model output token p50 (recent window).", rs.TTFTP50Ms)
+		gauge("capy2api_ttft_p95_ms", "Time to first model output token p95 (recent window).", rs.TTFTP95Ms)
 		gauge("capy2api_request_cache_hit_rate", "Recent requests cache hit rate.", rs.CacheHitRate)
 		gauge("capy2api_request_context_used_avg", "Recent requests average context tokens.", rs.ContextUsedAvg)
-		if len(rs.ByModel) > 0 {
-			models := make([]string, 0, len(rs.ByModel))
-			for model := range rs.ByModel {
+		modelSet := make(map[string]struct{}, len(rs.ByModel)+len(lt.ByModel))
+		for model := range rs.ByModel {
+			modelSet[model] = struct{}{}
+		}
+		for model := range lt.ByModel {
+			modelSet[model] = struct{}{}
+		}
+		if len(modelSet) > 0 {
+			models := make([]string, 0, len(modelSet))
+			for model := range modelSet {
 				models = append(models, model)
 			}
 			sort.Strings(models)
-			familyCounter("capy2api_model_requests_total", "Recent requests per served model.")
+			familyCounter("capy2api_model_requests_total", "Requests per served model (process lifetime).")
 			for _, model := range models {
-				fmt.Fprintf(&b, "capy2api_model_requests_total{model=\"%s\"} %d\n", promEscapeLabel(model), rs.ByModel[model].Requests)
+				fmt.Fprintf(&b, "capy2api_model_requests_total{model=\"%s\"} %d\n", promEscapeLabel(model), lt.ByModel[model].Requests)
 			}
-			familyGauge("capy2api_model_ttft_p50_ms", "Time to first model output token p50 by model.")
+			familyGauge("capy2api_model_requests_window", "Requests per served model in the recent statistical window.")
+			for _, model := range models {
+				fmt.Fprintf(&b, "capy2api_model_requests_window{model=\"%s\"} %d\n", promEscapeLabel(model), rs.ByModel[model].Requests)
+			}
+			familyGauge("capy2api_model_ttft_p50_ms", "Time to first model output token p50 by model (recent window).")
 			for _, model := range models {
 				fmt.Fprintf(&b, "capy2api_model_ttft_p50_ms{model=\"%s\"} %g\n", promEscapeLabel(model), rs.ByModel[model].TTFTP50Ms)
 			}
-			familyGauge("capy2api_model_ttft_p95_ms", "Time to first model output token p95 by model.")
+			familyGauge("capy2api_model_ttft_p95_ms", "Time to first model output token p95 by model (recent window).")
 			for _, model := range models {
 				fmt.Fprintf(&b, "capy2api_model_ttft_p95_ms{model=\"%s\"} %g\n", promEscapeLabel(model), rs.ByModel[model].TTFTP95Ms)
 			}
-			familyGauge("capy2api_model_cache_hit_rate", "Prompt cache hit rate by model.")
+			familyGauge("capy2api_model_cache_hit_rate", "Prompt cache hit rate by model (recent window).")
 			for _, model := range models {
 				fmt.Fprintf(&b, "capy2api_model_cache_hit_rate{model=\"%s\"} %g\n", promEscapeLabel(model), rs.ByModel[model].CacheHitRate)
 			}
-			familyCounter("capy2api_model_cache_input_tokens_total", "Observed input tokens by model.")
+			familyCounter("capy2api_model_cache_input_tokens_total", "Observed input tokens by model (process lifetime).")
 			for _, model := range models {
-				fmt.Fprintf(&b, "capy2api_model_cache_input_tokens_total{model=\"%s\"} %d\n", promEscapeLabel(model), rs.ByModel[model].CacheInputTokens)
+				fmt.Fprintf(&b, "capy2api_model_cache_input_tokens_total{model=\"%s\"} %d\n", promEscapeLabel(model), lt.ByModel[model].CacheInputTokens)
 			}
-			familyCounter("capy2api_model_cache_read_tokens_total", "Observed cache-read tokens by model.")
+			familyCounter("capy2api_model_cache_read_tokens_total", "Observed cache-read tokens by model (process lifetime).")
 			for _, model := range models {
-				fmt.Fprintf(&b, "capy2api_model_cache_read_tokens_total{model=\"%s\"} %d\n", promEscapeLabel(model), rs.ByModel[model].CacheReadTokens)
+				fmt.Fprintf(&b, "capy2api_model_cache_read_tokens_total{model=\"%s\"} %d\n", promEscapeLabel(model), lt.ByModel[model].CacheReadTokens)
 			}
-			familyCounter("capy2api_model_stream_turns_total", "Streaming turns by model.")
+			familyCounter("capy2api_model_stream_turns_total", "Streaming turns by model (process lifetime).")
 			for _, model := range models {
-				fmt.Fprintf(&b, "capy2api_model_stream_turns_total{model=\"%s\"} %d\n", promEscapeLabel(model), rs.ByModel[model].StreamTurns)
+				fmt.Fprintf(&b, "capy2api_model_stream_turns_total{model=\"%s\"} %d\n", promEscapeLabel(model), lt.ByModel[model].StreamTurns)
 			}
-			familyCounter("capy2api_model_stream_content_chunks_total", "Visible content chunks delivered by model.")
+			familyCounter("capy2api_model_stream_content_chunks_total", "Visible content chunks delivered by model (process lifetime).")
 			for _, model := range models {
-				fmt.Fprintf(&b, "capy2api_model_stream_content_chunks_total{model=\"%s\"} %d\n", promEscapeLabel(model), rs.ByModel[model].ContentChunksTotal)
+				fmt.Fprintf(&b, "capy2api_model_stream_content_chunks_total{model=\"%s\"} %d\n", promEscapeLabel(model), lt.ByModel[model].ContentChunksTotal)
 			}
-			familyCounter("capy2api_model_stream_one_block_turns_total", "Streaming turns whose content arrived as one block, by model.")
+			familyCounter("capy2api_model_stream_one_block_turns_total", "Streaming turns whose content arrived as one block, by model (process lifetime).")
 			for _, model := range models {
-				fmt.Fprintf(&b, "capy2api_model_stream_one_block_turns_total{model=\"%s\"} %d\n", promEscapeLabel(model), rs.ByModel[model].OneBlockTurns)
+				fmt.Fprintf(&b, "capy2api_model_stream_one_block_turns_total{model=\"%s\"} %d\n", promEscapeLabel(model), lt.ByModel[model].OneBlockTurns)
 			}
-			familyCounter("capy2api_model_stream_reconnects_total", "Public SSE reconnects by model.")
+			familyCounter("capy2api_model_stream_reconnects_total", "Public SSE reconnects by model (process lifetime).")
 			for _, model := range models {
-				fmt.Fprintf(&b, "capy2api_model_stream_reconnects_total{model=\"%s\"} %d\n", promEscapeLabel(model), rs.ByModel[model].ReconnectsTotal)
+				fmt.Fprintf(&b, "capy2api_model_stream_reconnects_total{model=\"%s\"} %d\n", promEscapeLabel(model), lt.ByModel[model].ReconnectsTotal)
 			}
-			familyCounter("capy2api_model_stream_divergences_total", "Stream prefix divergences by model.")
+			familyCounter("capy2api_model_stream_divergences_total", "Stream prefix divergences by model (process lifetime).")
 			for _, model := range models {
-				fmt.Fprintf(&b, "capy2api_model_stream_divergences_total{model=\"%s\"} %d\n", promEscapeLabel(model), rs.ByModel[model].DivergencesTotal)
+				fmt.Fprintf(&b, "capy2api_model_stream_divergences_total{model=\"%s\"} %d\n", promEscapeLabel(model), lt.ByModel[model].DivergencesTotal)
 			}
 		}
 	}

@@ -273,14 +273,29 @@ func (s *Server) cacheStatsSnapshot() CacheStats {
 	return out
 }
 
+const maxCacheCollectors = 8
+
 // collectTurnCache fetches usage and context accounting asynchronously after a
-// turn finishes. It never runs on the response path.
+// turn finishes. It never runs on the response path; the semaphore bounds how
+// many collector goroutines can be in flight at once during traffic bursts.
 func (s *Server) collectTurnCache(acc *store.Account, jwt, org, jamID, key, reqID string, fresh bool, beforeCursor string, idleGapMs int64, turnStart time.Time, knownUsage *upstream.Usage, affinityKey string) {
 	if !s.cacheMetricsEnabled() || acc == nil || jamID == "" {
 		return
 	}
 	uid := acc.UID
+	if s.cacheCollectorSem != nil {
+		select {
+		case s.cacheCollectorSem <- struct{}{}:
+		default:
+			s.cacheCollectorDrops.Add(1)
+			log.Printf("chat: cache collector saturated; skipping jam=%s req=%s", jamID, reqID)
+			return
+		}
+	}
 	go func() {
+		if s.cacheCollectorSem != nil {
+			defer func() { <-s.cacheCollectorSem }()
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 		defer cancel()
 		var usage *upstream.Usage

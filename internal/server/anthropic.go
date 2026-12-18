@@ -59,10 +59,11 @@ type anthropicBlock struct {
 	Thinking  string          `json:"thinking"`
 	Title     string          `json:"title"`
 	Source    struct {
-		Type      string `json:"type"`
-		MediaType string `json:"media_type"`
-		Data      string `json:"data"`
-		URL       string `json:"url"`
+		Type      string          `json:"type"`
+		MediaType string          `json:"media_type"`
+		Data      string          `json:"data"`
+		URL       string          `json:"url"`
+		Content   json.RawMessage `json:"content"`
 	} `json:"source"`
 }
 
@@ -87,6 +88,16 @@ func anthropicDocument(b anthropicBlock) chatImage {
 		}
 		out.MediaType = mediaType
 		out.URL = "data:" + mediaType + ";base64," + base64.StdEncoding.EncodeToString([]byte(src.Data))
+	case "content":
+		contentText := anthropicText(src.Content)
+		if strings.TrimSpace(contentText) == "" {
+			return chatImage{Kind: "file", URL: "unsupported://anthropic-document/empty-content", MediaType: mediaType}
+		}
+		if mediaType == "" {
+			mediaType = "text/plain"
+		}
+		out.MediaType = mediaType
+		out.URL = "data:" + mediaType + ";base64," + base64.StdEncoding.EncodeToString([]byte(contentText))
 	case "url":
 		u := strings.TrimSpace(src.URL)
 		if u == "" {
@@ -216,15 +227,8 @@ func anthropicToChat(ar *anthropicRequest) (*chatRequest, error) {
 		for _, b := range blocks {
 			switch b.Type {
 			case "tool_result":
-				body := anthropicText(b.Content)
-				if b.IsError && body != "" {
-					body = "Error: " + body
-				}
-				req.Messages = append(req.Messages, chatMessage{
-					Role:       "tool",
-					ToolCallID: strings.TrimSpace(b.ToolUseID),
-					Content:    jsonString(body),
-				})
+				toolMsg := anthropicToolResultMessage(b)
+				req.Messages = append(req.Messages, toolMsg)
 			case "text":
 				if b.Text != "" {
 					textParts = append(textParts, b.Text)
@@ -345,6 +349,49 @@ func anthropicText(raw json.RawMessage) string {
 		return strings.Join(parts, "\n\n")
 	}
 	return ""
+}
+
+// anthropicToolResultMessage parses a tool_result block, preserving text,
+// embedded image blocks and embedded document blocks (the latter two become
+// tool-message attachments that the gateway uploads for the model).
+func anthropicToolResultMessage(b anthropicBlock) chatMessage {
+	msg := chatMessage{Role: "tool", ToolCallID: strings.TrimSpace(b.ToolUseID)}
+	trimmed := bytes.TrimSpace(b.Content)
+	var body string
+	if len(trimmed) > 0 && string(trimmed) != "null" {
+		var asString string
+		if json.Unmarshal(trimmed, &asString) == nil {
+			body = asString
+		} else {
+			var blocks []anthropicBlock
+			if json.Unmarshal(trimmed, &blocks) == nil {
+				var texts []string
+				var images, files []chatImage
+				for _, sub := range blocks {
+					switch sub.Type {
+					case "text", "":
+						if sub.Text != "" {
+							texts = append(texts, sub.Text)
+						}
+					case "image":
+						images = append(images, anthropicImage(sub))
+					case "document":
+						files = append(files, anthropicDocument(sub))
+					}
+				}
+				body = strings.Join(texts, "\n\n")
+				msg.Images = images
+				msg.Files = files
+			} else {
+				body = anthropicText(b.Content)
+			}
+		}
+	}
+	if b.IsError && body != "" {
+		body = "Error: " + body
+	}
+	msg.Content = jsonString(body)
+	return msg
 }
 
 func jsonString(s string) json.RawMessage {

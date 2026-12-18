@@ -26,11 +26,17 @@
 | 监听 | `*:8791` |
 | 自启 | `systemctl enable capy2api` 已开启 |
 | 崩溃重启 | `Restart=on-failure`，`RestartSec=5s` |
-| 文件系统 | `ProtectSystem=strict`；只有 `data/`、`auths/`、`config.json` 可写，二进制只读 |
+| 文件系统 | `ProtectSystem=strict`；`ReadWritePaths=/opt/capy2api/data /opt/capy2api/auths /opt/capy2api/config.json /opt/capy2api` |
 
 > `auths/` **必须**可写：面板要增删账号、启停、补齐 `device_id` 和 `api_key`。
 > 早期版本把它设成只读，结果面板每次保存都报 `read-only file system`
 > ——加号、测试回填、启用禁用全部失效。
+>
+> 面板保存命名 API Key/模型策略同样依赖 `Config.Save` 的**同目录临时文件 + rename** 原子写：
+> 只让 `config.json` 单文件可写不够，父目录 `/opt/capy2api` 必须同时可写（目录属主 `capy2api:capy2api`，
+> systemd drop-in 补 `ReadWritePaths=/opt/capy2api`），否则面板保存会报
+> `save_failed: open /opt/capy2api/.config-*.tmp: read-only file system`。
+> 162 已通过 `/etc/systemd/system/capy2api.service.d/20-panel-config-write.conf` 修复。
 | 其他 | `NoNewPrivileges` / `PrivateTmp` / `PrivateDevices` / `ProtectHome` / `MemoryDenyWriteExecute` / `RestrictNamespaces` / `LockPersonality` |
 
 ## 常用命令
@@ -48,7 +54,7 @@ curl -s http://127.0.0.1:8791/healthz
 # 本地交叉编译
 GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -ldflags "-s -w" -o dist/capy2api-linux-amd64 ./cmd/server
 
-# 传到 .new，再原子替换
+# 传出 .new，再原子替换
 pscp dist/capy2api-linux-amd64 root@YOUR_HOST:/opt/capy2api/capy2api.new
 ssh root@YOUR_HOST '
   cd /opt/capy2api &&

@@ -219,6 +219,63 @@ type keyAccum struct {
 	durSum   int64
 }
 
+// LifetimeModelStats holds monotonic, process-lifetime counters for one model.
+type LifetimeModelStats struct {
+	Requests           uint64 `json:"requests"`
+	Succeeded          uint64 `json:"succeeded"`
+	Failed             uint64 `json:"failed"`
+	CacheSamples       uint64 `json:"cache_samples"`
+	CacheInputTokens   uint64 `json:"cache_input_tokens"`
+	CacheReadTokens    uint64 `json:"cache_read_tokens"`
+	StreamTurns        uint64 `json:"stream_turns"`
+	ContentChunksTotal uint64 `json:"content_chunks_total"`
+	ReasoningChunks    uint64 `json:"reasoning_chunks_total"`
+	OneBlockTurns      uint64 `json:"one_block_turns"`
+	ReconnectsTotal    uint64 `json:"reconnects_total"`
+	DivergencesTotal   uint64 `json:"divergences_total"`
+}
+
+// LifetimeKeyStats holds monotonic, process-lifetime counters for one API key.
+type LifetimeKeyStats struct {
+	Requests      uint64  `json:"requests"`
+	Succeeded     uint64  `json:"succeeded"`
+	Failed        uint64  `json:"failed"`
+	SuccessRate   float64 `json:"success_rate"`
+	AvgDurationMs float64 `json:"avg_duration_ms"`
+}
+
+// LifetimeStats contains counters that only ever increase for the lifetime of
+// the process. Prometheus _total metrics must use these, not the recent-ring
+// window statistics in Snapshot.
+type LifetimeStats struct {
+	Completed uint64                        `json:"completed"`
+	Succeeded uint64                        `json:"succeeded"`
+	Failed    uint64                        `json:"failed"`
+	ByKey     map[string]LifetimeKeyStats   `json:"by_key,omitempty"`
+	ByModel   map[string]LifetimeModelStats `json:"by_model,omitempty"`
+}
+
+type keyLifetime struct {
+	requests    atomic.Uint64
+	succeeded   atomic.Uint64
+	durationSum atomic.Uint64
+}
+
+type modelLifetime struct {
+	requests        atomic.Uint64
+	succeeded       atomic.Uint64
+	failed          atomic.Uint64
+	cacheSamples    atomic.Uint64
+	cacheInput      atomic.Uint64
+	cacheRead       atomic.Uint64
+	streamTurns     atomic.Uint64
+	contentChunks   atomic.Uint64
+	reasoningChunks atomic.Uint64
+	oneBlockTurns   atomic.Uint64
+	reconnects      atomic.Uint64
+	divergences     atomic.Uint64
+}
+
 // Snapshot is everything the panel reads in one call.
 type Snapshot struct {
 	StartedAt           time.Time             `json:"started_at"`
@@ -270,7 +327,37 @@ type Recorder struct {
 
 	inFlight int64
 
+	lifetimeCompleted atomic.Uint64
+	lifetimeSucceeded atomic.Uint64
+	lifetimeFailed    atomic.Uint64
+	lifetimeByKey     map[string]*keyLifetime
+	lifetimeByModel   map[string]*modelLifetime
+
 	archive *archiveWriter
+}
+
+func (r *Recorder) keyLifetimeLocked(name string) *keyLifetime {
+	if r.lifetimeByKey == nil {
+		r.lifetimeByKey = map[string]*keyLifetime{}
+	}
+	kl := r.lifetimeByKey[name]
+	if kl == nil {
+		kl = &keyLifetime{}
+		r.lifetimeByKey[name] = kl
+	}
+	return kl
+}
+
+func (r *Recorder) modelLifetimeLocked(model string) *modelLifetime {
+	if r.lifetimeByModel == nil {
+		r.lifetimeByModel = map[string]*modelLifetime{}
+	}
+	ml := r.lifetimeByModel[model]
+	if ml == nil {
+		ml = &modelLifetime{}
+		r.lifetimeByModel[model] = ml
+	}
+	return ml
 }
 
 // New builds a Recorder. A nil or disabled config still gives working
@@ -309,6 +396,44 @@ func (r *Recorder) Record(e Event) {
 		r.httpOK++
 	}
 	r.durationSum += e.DurationMs
+	r.lifetimeCompleted.Add(1)
+	if e.OK {
+		r.lifetimeSucceeded.Add(1)
+	} else {
+		r.lifetimeFailed.Add(1)
+	}
+	if e.Model != "" {
+		ml := r.modelLifetimeLocked(e.Model)
+		ml.requests.Add(1)
+		if e.OK {
+			ml.succeeded.Add(1)
+		} else {
+			ml.failed.Add(1)
+		}
+		if e.CacheInputTokens > 0 {
+			ml.cacheSamples.Add(1)
+			ml.cacheInput.Add(uint64(e.CacheInputTokens))
+			ml.cacheRead.Add(uint64(e.CacheReadTokens))
+		}
+		if e.Stream {
+			ml.streamTurns.Add(1)
+			if e.ContentChunks > 0 {
+				ml.contentChunks.Add(uint64(e.ContentChunks))
+			}
+			if e.ReasoningChunks > 0 {
+				ml.reasoningChunks.Add(uint64(e.ReasoningChunks))
+			}
+			if e.StreamOneBlock {
+				ml.oneBlockTurns.Add(1)
+			}
+			if e.StreamReconnects > 0 {
+				ml.reconnects.Add(uint64(e.StreamReconnects))
+			}
+			if e.StreamDivergences > 0 {
+				ml.divergences.Add(uint64(e.StreamDivergences))
+			}
+		}
+	}
 	if name := e.KeyName; name != "" {
 		acc := r.byKey[name]
 		if acc == nil {
@@ -320,6 +445,14 @@ func (r *Recorder) Record(e Event) {
 			acc.ok++
 		}
 		acc.durSum += e.DurationMs
+		kl := r.keyLifetimeLocked(name)
+		kl.requests.Add(1)
+		if e.OK {
+			kl.succeeded.Add(1)
+		}
+		if e.DurationMs > 0 {
+			kl.durationSum.Add(uint64(e.DurationMs))
+		}
 	}
 	r.mu.Unlock()
 
@@ -355,6 +488,14 @@ func (r *Recorder) UpdateCache(requestID string, u CacheUpdate) {
 		if r.recent[i].RequestID != requestID {
 			continue
 		}
+		if u.InputTokens > 0 && r.recent[i].CacheInputTokens == 0 && r.recent[i].Model != "" {
+			ml := r.modelLifetimeLocked(r.recent[i].Model)
+			ml.cacheSamples.Add(1)
+			ml.cacheInput.Add(uint64(u.InputTokens))
+			if u.CacheReadTokens > 0 {
+				ml.cacheRead.Add(uint64(u.CacheReadTokens))
+			}
+		}
 		applyCacheUpdate(&r.recent[i], u)
 		updated = true
 		break
@@ -384,6 +525,51 @@ func applyCacheUpdate(e *Event, u CacheUpdate) {
 	if len(u.ContextSegments) > 0 {
 		e.ContextSegments = u.ContextSegments
 	}
+}
+
+// Lifetime returns process-lifetime monotonic counters suitable for Prometheus
+// _total metrics. Recent-ring window statistics stay in Snapshot.
+func (r *Recorder) Lifetime() LifetimeStats {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := LifetimeStats{
+		Completed: r.lifetimeCompleted.Load(),
+		Succeeded: r.lifetimeSucceeded.Load(),
+		Failed:    r.lifetimeFailed.Load(),
+	}
+	if len(r.lifetimeByKey) > 0 {
+		out.ByKey = make(map[string]LifetimeKeyStats, len(r.lifetimeByKey))
+		for name, kl := range r.lifetimeByKey {
+			reqs := kl.requests.Load()
+			ok := kl.succeeded.Load()
+			ls := LifetimeKeyStats{Requests: reqs, Succeeded: ok, Failed: reqs - ok}
+			if reqs > 0 {
+				ls.SuccessRate = float64(ok) / float64(reqs)
+				ls.AvgDurationMs = float64(kl.durationSum.Load()) / float64(reqs)
+			}
+			out.ByKey[name] = ls
+		}
+	}
+	if len(r.lifetimeByModel) > 0 {
+		out.ByModel = make(map[string]LifetimeModelStats, len(r.lifetimeByModel))
+		for model, ml := range r.lifetimeByModel {
+			out.ByModel[model] = LifetimeModelStats{
+				Requests:           ml.requests.Load(),
+				Succeeded:          ml.succeeded.Load(),
+				Failed:             ml.failed.Load(),
+				CacheSamples:       ml.cacheSamples.Load(),
+				CacheInputTokens:   ml.cacheInput.Load(),
+				CacheReadTokens:    ml.cacheRead.Load(),
+				StreamTurns:        ml.streamTurns.Load(),
+				ContentChunksTotal: ml.contentChunks.Load(),
+				ReasoningChunks:    ml.reasoningChunks.Load(),
+				OneBlockTurns:      ml.oneBlockTurns.Load(),
+				ReconnectsTotal:    ml.reconnects.Load(),
+				DivergencesTotal:   ml.divergences.Load(),
+			}
+		}
+	}
+	return out
 }
 
 // Snapshot returns current counters plus the recent ring.

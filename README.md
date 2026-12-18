@@ -16,7 +16,7 @@ OpenAI 客户端 ──► capy2api ──► api.capy.ai ──► Capy agent�
 - `POST /v1/chat/completions` —— OpenAI Chat Completions，流式与非流式，UTF-8 无损
 - `POST /v1/messages` / `POST /v1/messages/count_tokens` —— Anthropic Messages 协议兼容（Claude Code / Anthropic SDK，支持 `x-api-key`、tool_use/tool_result、流式 thinking/text/tool_use 块）
 - `POST /v1/responses`（及 `/responses`）—— OpenAI Responses 协议兼容（input 条目数组、instructions、function tools/function_call_output、命名 SSE 事件）
-- **图片与通用文件附件** —— OpenAI Chat `image_url` / `file`、Responses `input_image` / `input_file`、Anthropic `image` / `document`（base64 data URI、内联 `file_data` 或公网 http(s) URL），支持 PNG/JPEG/GIF/WebP/AVIF/HEIC/SVG 图片与 HTML/SVG/PDF/文本/JSON 等任意文件；网关经 `/api/v1/files` presign 上传后把附件带入 Capy 消息（三种协议均已实测）
+- **图片与通用文件附件** —— OpenAI Chat `image_url` / `file`、Responses `input_image` / `input_file`、Anthropic `image` / `document`（base64 data URI、内联 `file_data` 或公网 http(s) URL），支持 PNG/JPEG/GIF/WebP/AVIF/HEIC/SVG 图片与 HTML/SVG/PDF/文本/JSON 等任意文件；网关经 `/api/v1/files` presign 上传后把附件带入 Capy 消息（三种协议均已实测）。支持跨轮历史附件重建（重建 jam、换号或上下文压缩时按配额重传）以及协议嵌套来源（Anthropic `tool_result` / `document source.type=content`、Responses `function_call_output` 内嵌图片/文件）；同内容附件真去重并保留文件名别名与出现次数（同一内容只上传并引用一次，别名与次数由提示词附件说明传递，避免上游拒绝重复 `fileId`）
 - `GET /v1/models` / `GET /v1/models/{model}` —— 自动发现当前账号的免费模型（只返回上游身份字段；模型能力边界由上层 AI Agent 自行声明，网关不硬编码 `modalities`/`supports_vision`/`supports_reasoning`）
 - `GET /healthz` / `GET /status` / `GET /metrics` —— 探活与账号池状态（`/status`、`/metrics` 仅接受主 API key；账号 UID 在 `/status` 脱敏、在 Prometheus 标签中哈希）
 - **`/panel/` 管理面板** —— 账号增删启停、健康探测、模型策略，同一个 API key 鉴权（未配置 API key 时 fail-closed 返回 503）
@@ -95,10 +95,24 @@ OpenAI 客户端 ──► capy2api ──► api.capy.ai ──► Capy agent�
 - `upstream.prewarm_jams` 默认关闭。启用后可设置 `upstream.prewarm_model` 为单个模型 ID，留空则不限制模型。预热会额外创建上游会话；未确认初始化回合结束时走普通新建流程。
 - Responses 的 `reasoning.effort`、Chat 的 `reasoning_effort`、Messages 的 `output_config.effort` 只作用于当前请求。Particle-1 映射至 low/medium/high；DeepSeek V4.1 Flash Ads、GLM 5.3 Flash Ads 映射至 low/high/max（medium → high，xhigh → max）。none/minimal 使用最低档，不代表关闭思考。未知模型沿用 `upstream.reasoning_mode`。
 - `upstream.max_prompt_chars` 按 UTF-8 **字节**计，默认 120000，并非模型上下文窗口。优先保留指令与最新输入；无法容纳时返回 `prompt_too_large`。Responses 可用 `previous_response_id` 延续同一会话（映射 5s 周期 + 退出时原子落盘 `<data_dir>/responses.json` 并保留 `.bak`，重启后可续聊；未知/过期 id 返回 400），跨重启或未命中时仍需回传历史。
-- 回合结束后从 app API 回填 assistant 用量并随响应返回（`upstream.usage_fetch_timeout` 默认 `4000ms`，设为 `0` 关闭；两次尝试间隔 200ms）；超时或上游未提供用量时计数可能为 0。流式终态不等待同步回填（见上），非流式仍同步回填。流式输出中断会报告错误，收到部分正文不代表回合完成。
+- 回合结束后从 app API 回填 assistant 用量并随响应返回（`upstream.usage_fetch_timeout` 默认 `4000ms`，设为 `0` 关闭；两次尝试间隔 200ms）；超时或上游未提供用量时计数可能为 0。流式终态默认不再同步等待 usage（`upstream.streaming_usage_wait` 默认 `0`；可用 `streaming_usage_wait_by_model` 按模型前缀覆盖，最长前缀优先），非流式仍同步回填。如需流式终态前等待有界回填，可配置正时长（例如 `"streaming_usage_wait": "150ms"`）。流式输出中断会报告错误，收到部分正文不代表回合完成。
 - **流式稳健性与模型差异**（2026-12-17 续）：`streamViaPublic` 在 SSE 断流/异常 EOF/5xx 时会携带 `after=<lastEventID>` 重连（最多 3 次、间隔 150ms），复用同一 `Accumulator` 继续对账，已下发的前缀不会重复；4xx、事件级错误和 stall 不重试。`realtime.subscribe_wait` 默认 `0`（非阻塞检查订阅就绪，不增加首字延迟；可设正时长换取更强首包保证），`realtime.terminal_only_models` 默认 `["deepseek/"]`（可用 `[]` 或 env `CAPY2API_REALTIME_TERMINAL_ONLY_MODELS=none` 关闭），控制是否忽略 provisional `text-delta`。`reqlog` 新增 `content_chunks` / `reasoning_chunks` / `last_content_ms` / `stream_gap_ms` / `stream_reconnects` / `stream_one_block` / `stream_divergences`，日志有 `stream stats` 行（带 request_id）；`/metrics` 暴露 `capy2api_stream_divergences_total`、`capy2api_stream_single_block_turns_total` 与按模型的 `capy2api_model_ttft_p50_ms`/`p95`。注意：DeepSeek 等模型正文最终快照可能只能整块到达（reasoning 仍逐块流式）；网关无法为上游未提供的 token 增量凭空造流，流式兜底路径已设 30s 写超时，慢客户端会断开而不再阻塞 Hub/请求。
 - **安全与稳定性加固**（2026-12-18 审计 10 项）：模型策略/命名 API key 更新经配置锁 + 快照，`Config.Save` 使用临时文件 + fsync + 0600 + rename 原子写；Realtime Hub 对慢订阅者满队列直接丢弃并计数 `slow_drops`，不再阻塞 readLoop；远程图片拉取拦截 CGNAT/Tailscale 与保留网段并校验 MIME/魔数；`/status`、`/metrics` 仅接受主 key，面板未配置 key 时 503 fail-closed，`/status` 账号 UID/邮箱等脱敏；上传声明阶段的 5xx/传输错误/畸形响应与缺字段 target 统一归为账号中立的 `fileUploadError`；Responses 映射持久化并改为堆+链表 O(log n) 过期/淘汰；出站 public API client 缓存有 64 项/30 分钟上限并在删号时释放。详见 `docs/OPTIMIZATION_BACKLOG.md` 末尾 2026-12-18 条。
 - **审计加固二轮（2026-12-18，10 项 + 任意附件）**：命名 API key 增加稳定 `scope`（`key-<sha256 前16字节>`，改名不串会话，主 key 固定 `default`）并严格校验配置（禁止保留名 `default`、重名/撞主 key/非法并发与 RPM 拒绝启动或保存）；附件解析通用化为图片与任意文件，支持 HTML/SVG/PDF/文本等并加固 MIME/文件名/字节校验，`file_id` 明确 400；SSE 写入失败通过 `sseStream.onWriteErr` 取消上游并停止心跳（首次失败只回调一次）；Responses 持久化新增 `saveMu`、损坏回退 `.bak`、临时文件 fsync/rename、过期堆压缩及内存磁盘合并加载；Realtime Hub 订阅支持最多 3 次重试与丢失检测（`realtimeResubscribes` 指标），slow drop 改为进程级计数；新增缓存亲和选号（`pool.cache_affinity` 默认开，同一前缀哈希优先路由到上次缓存命中的账号，TTL 6h/2048 条上限，`capy2api_cache_affinity_*` 指标）；Prometheus 全量补齐 HELP/TYPE、标签转义并新增按模型 cache/stream 指标与进程级指标，`/status.stream_diagnostics` 增加 `realtime_slow_drops_total`/`realtime_resubscribes`/`invalid_tool_calls_total`；工具名排序去重、正文含 sentinel 的普通散文不再误判 `invalid_tool_call` 并计数非法调用。详见 `docs/PROTOCOL.md` §11.11 与 `docs/OPTIMIZATION_BACKLOG.md` 末尾。
+
+- **审计加固三轮（2026-12-18，10 项）**：缓存亲和表改为严格上限 + LRU/TTL 并接入负载/容量感知选号；命名 API key 面板保存热更新保留 `keyState` 运行态，`Config.Save` 校验 `api_keys`，保存失败回滚配置与运行时；附件预算前置到解析/流式累计/请求级共享预算与并发控制，同内容真去重保留文件名别名与出现次数（单次上传单次引用，别名/次数写入提示词附件说明），历史轮与 Anthropic/Responses 嵌套工具输出附件可还原；模型解析/白名单/Key 模型限制/`tool_choice`/工具定义/基础消息校验前移到附件下载之前；Responses 主文件损坏不覆盖 `.bak`、损坏文件隔离并支持恢复→保存→再损坏循环；Prometheus `_total` 改为进程生命周期单调累计计数器，窗口统计仅用于 `/status` 与 `_window`/gauge；Realtime Hub 订阅改为延迟上游退订 + grace 复用、订阅表上限、重试/超时/退订/限流指标与 timer 清理；附件 MIME 规范化按声明/魔数/扩展名优先级判断（JSON/Markdown/CSV 不再误判 `text/plain`，严格校验 SVG 并拒绝 HTML 伪装）；流式尾部默认移除 350ms usage 同步等待并限制后台缓存收集并发（8，满则计数丢弃）。详见 `docs/PROTOCOL.md` §11.12 与 `docs/OPTIMIZATION_BACKLOG.md` 末尾。
+- **流式尾部配置示例**：
+
+```jsonc
+"upstream": {
+  "streaming_usage_wait": "0s",            // 默认 0：终态前不等 usage；可设 "150ms" 等有界值
+  "streaming_usage_wait_by_model": {
+    "deepseek/": "150ms"                   // 按模型前缀覆盖，最长前缀优先
+  }
+}
+```
+
+注意：默认 `0` 时若上游公开 SSE 不携带 usage，客户端在流式响应里看到的 usage 可能为 0；usage 仍由后台 collector 异步补记到请求日志与指标。公开 SSE 本身在最后一个正文增量后可能仍有约 0.5–1.0s 的终态确认延迟，网关无法伪造上游终态事件。
 
 ## 快速开始
 
@@ -272,6 +286,8 @@ docs/          协议与部署文档
 
 - **流式依赖 realtime 早期通道**：公开 API SSE 对最终答案仍是整段回报；实时 `reasoning_content` /
   `content` 增量来自桌面端 realtime WebSocket，且无法提供上游未暴露的 token 级元数据（如逐 token logprobs）。
+  流式终态默认不再同步等待 usage（`upstream.streaming_usage_wait` 默认 `0`），因此上游公开 SSE 未携带 usage 时流内 usage 可能为 0；
+  需要终态前回填可配置 `streaming_usage_wait` 或 `streaming_usage_wait_by_model`。公开 SSE 在最后正文增量后仍可能有约 0.5–1.0s 的终态确认延迟。
 - **工具调用是提示词级桥接，不是 Capy 内部工具透传**：客户端 `tools` 被映射为文本 JSON envelope，
   网关校验后返回标准 `tool_calls`；Capy agent 自身内置工具（bash/read/write 等）不暴露给客户端，
   且模型偶尔不遵守 envelope 时只能单次纠正重试后报 `invalid_tool_call`。

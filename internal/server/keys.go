@@ -128,20 +128,33 @@ func newKeyGate(cfg *config.Config) *keyGate {
 }
 
 func (g *keyGate) rebuild(specs []config.APIKeySpec) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	reuse := make(map[[32]byte]*keyState, len(g.byHash))
+	for hash, st := range g.byHash {
+		reuse[hash] = st
+	}
 	states := make([]*keyState, 0, len(specs))
 	byHash := make(map[[32]byte]*keyState, len(specs))
 	for _, sp := range specs {
-		scope := keyScope(sp.Key)
-		st := &keyState{spec: sp, scope: scope}
+		sp.Models = append([]string(nil), sp.Models...)
+		keyHash := sha256.Sum256([]byte(sp.Key))
+		st := reuse[keyHash]
+		if st != nil {
+			// Preserve in-flight count and RPM bucket across hot reloads.
+			st.mu.Lock()
+			st.spec = sp
+			st.mu.Unlock()
+		} else {
+			st = &keyState{spec: sp, scope: keyScope(sp.Key)}
+		}
 		states = append(states, st)
 		if sp.Key != "" {
-			byHash[sha256.Sum256([]byte(sp.Key))] = st
+			byHash[keyHash] = st
 		}
 	}
-	g.mu.Lock()
 	g.states = states
 	g.byHash = byHash
-	g.mu.Unlock()
 }
 
 func bearerToken(r *http.Request) string {

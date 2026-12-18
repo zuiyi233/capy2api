@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"mime"
 	"net"
 	"net/http"
@@ -39,6 +40,7 @@ import (
 
 const (
 	maxTurnMediaFiles           = 8
+	maxHistoryMediaFiles        = 24
 	maxTurnMediaBytes           = 20 << 20
 	maxTurnMediaTotal           = 40 << 20
 	mediaFetchTimeout           = 20 * time.Second
@@ -74,9 +76,61 @@ type chatImage struct {
 func (c chatImage) isFile() bool { return strings.EqualFold(strings.TrimSpace(c.Kind), "file") }
 
 type resolvedMedia struct {
-	Filename  string
-	MediaType string
-	Data      []byte
+	Filename    string
+	MediaType   string
+	Data        []byte
+	Aliases     []string
+	Occurrences int
+}
+
+var errMediaTotalLimit = fmt.Errorf("attached files exceed the %d MB total limit", maxTurnMediaTotal>>20)
+
+type mediaBudget struct {
+	mu   sync.Mutex
+	used int64
+	max  int64
+}
+
+func newMediaBudget(max int64) *mediaBudget { return &mediaBudget{max: max} }
+
+func (b *mediaBudget) reserve(n int) error {
+	if b == nil || n <= 0 {
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.used+int64(n) > b.max {
+		return errMediaTotalLimit
+	}
+	b.used += int64(n)
+	return nil
+}
+
+func mediaContentDigest(mediaType string, data []byte) [32]byte {
+	h := sha256.New()
+	h.Write([]byte(mediaType))
+	h.Write([]byte{0})
+	h.Write(data)
+	var sum [32]byte
+	copy(sum[:], h.Sum(nil))
+	return sum
+}
+
+func totalResolvedBytes(media []resolvedMedia) int {
+	total := 0
+	for _, m := range media {
+		total += len(m.Data)
+	}
+	return total
+}
+
+func containsString(list []string, want string) bool {
+	for _, s := range list {
+		if s == want {
+			return true
+		}
+	}
+	return false
 }
 
 // uploadedTurnFile is an uploaded attachment with both the public API
@@ -325,7 +379,7 @@ func splitAttachments(atts []chatImage) (images, files []chatImage) {
 }
 
 func messageAttachments(m chatMessage) []chatImage {
-	if m.Role != "user" {
+	if m.Role != "user" && m.Role != "tool" {
 		return nil
 	}
 	out := make([]chatImage, 0, len(m.Images)+len(m.Files))
@@ -337,20 +391,57 @@ func messageAttachments(m chatMessage) []chatImage {
 	return out
 }
 
-// turnAttachments returns attachments from the newest user message. Requests
-// that are continuing a tool loop carry tool results after the last user
-// message, so there is no new attachment to upload for that turn.
+func attachmentResolveKey(att chatImage) string {
+	kind := "image"
+	if att.isFile() {
+		kind = "file"
+	}
+	return kind + "\x00" + normalizeMimeType(att.MediaType) + "\x00" + strings.TrimSpace(att.URL)
+}
+
+func attachmentIdentityKey(att chatImage) string {
+	return attachmentResolveKey(att) + "\x00" + strings.TrimSpace(att.Filename)
+}
+
+// turnAttachments returns attachments newly introduced by the current turn:
+// attachments in the newest user message, or attachments embedded in tool
+// results that follow it. Pure-text tool continuations carry no new media.
 func turnAttachments(msgs []chatMessage) []chatImage {
+	lastUser := -1
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].Role == "user" {
+			lastUser = i
+			break
+		}
+	}
+	if lastUser < 0 {
+		// Tool-result continuations (for example Responses input containing only
+		// function_call_output, or Anthropic tool_result turns) can carry embedded
+		// images/files without repeating a user message. Collect attachments from
+		// the trailing tool messages so those files still reach the model.
+		start := len(msgs)
+		for start > 0 && msgs[start-1].Role == "tool" {
+			start--
+		}
+		var toolAtts []chatImage
+		for i := start; i < len(msgs); i++ {
+			toolAtts = append(toolAtts, messageAttachments(msgs[i])...)
+		}
+		return toolAtts
+	}
+	var toolAtts []chatImage
+	for i := lastUser + 1; i < len(msgs); i++ {
+		if msgs[i].Role == "tool" {
+			toolAtts = append(toolAtts, messageAttachments(msgs[i])...)
+		}
+	}
+	if len(toolAtts) > 0 {
+		return toolAtts
+	}
 	if strings.TrimSpace(trailingToolResults(msgs)) != "" {
 		return nil
 	}
-	for i := len(msgs) - 1; i >= 0; i-- {
-		if msgs[i].Role != "user" {
-			continue
-		}
-		return messageAttachments(msgs[i])
-	}
-	return nil
+	return messageAttachments(msgs[lastUser])
 }
 
 // turnImages returns only image attachments from the newest user message. It
@@ -467,10 +558,141 @@ func attachmentOnlyPrompt(msgs []chatMessage) string {
 
 func imageOnlyPrompt(msgs []chatMessage) string { return attachmentOnlyPrompt(msgs) }
 
+// resolveMediaBatch resolves attachments concurrently with a shared memory
+// budget. Identical sources (same kind/declared type/URL) are decoded or
+// fetched once even when referenced under multiple filenames. In strict mode
+// the first error aborts the batch; in best-effort mode bad historical
+// attachments are logged and skipped.
+func resolveMediaBatch(ctx context.Context, atts []chatImage, budget *mediaBudget, concurrency int, strict bool) ([]resolvedMedia, error) {
+	if len(atts) == 0 {
+		return nil, nil
+	}
+	if budget == nil {
+		budget = newMediaBudget(maxTurnMediaTotal)
+	}
+	if concurrency <= 0 {
+		concurrency = mediaResolveConcurrency
+	}
+	type batchGroup struct {
+		firstIndex int
+		att        chatImage
+		src        resolvedSource
+		err        error
+	}
+	groups := make([]*batchGroup, 0, len(atts))
+	byKey := make(map[string]*batchGroup, len(atts))
+	groupAt := make([]*batchGroup, len(atts))
+	for i, att := range atts {
+		key := attachmentResolveKey(att)
+		g, ok := byKey[key]
+		if !ok {
+			g = &batchGroup{firstIndex: i, att: att}
+			byKey[key] = g
+			groups = append(groups, g)
+		}
+		groupAt[i] = g
+	}
+	sem := make(chan struct{}, concurrency)
+	var wg sync.WaitGroup
+	for _, g := range groups {
+		wg.Add(1)
+		go func(g *batchGroup) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				g.err = ctx.Err()
+				return
+			}
+			if ctx.Err() != nil {
+				g.err = ctx.Err()
+				return
+			}
+			g.src, g.err = loadAttachmentSource(ctx, g.att, g.firstIndex+1, budget)
+		}(g)
+	}
+	wg.Wait()
+	if strict {
+		for i := range atts {
+			if g := groupAt[i]; g.err != nil {
+				return nil, g.err
+			}
+		}
+	}
+	var out []resolvedMedia
+	seen := make(map[[32]byte]int, len(atts))
+	for i, att := range atts {
+		g := groupAt[i]
+		if g.err != nil {
+			if strict {
+				return nil, g.err
+			}
+			log.Printf("chat: skipping historical attachment #%d: %v", i+1, g.err)
+			continue
+		}
+		m, err := finalizeResolvedMedia(att, i+1, g.src)
+		if err != nil {
+			if strict {
+				return nil, err
+			}
+			log.Printf("chat: skipping historical attachment #%d: %v", i+1, err)
+			continue
+		}
+		sum := mediaContentDigest(m.MediaType, m.Data)
+		if pos, ok := seen[sum]; ok {
+			if m.Filename != "" && m.Filename != out[pos].Filename && !containsString(out[pos].Aliases, m.Filename) {
+				out[pos].Aliases = append(out[pos].Aliases, m.Filename)
+			}
+			out[pos].Occurrences++
+			continue
+		}
+		if m.Occurrences == 0 {
+			m.Occurrences = 1
+		}
+		seen[sum] = len(out)
+		out = append(out, m)
+	}
+	return out, nil
+}
+
+// attachmentAliasNote carries deduplicated filename aliases and occurrence
+// counts in the prompt text. Upstream rejects duplicate fileId entries in one
+// message's files array, so aliases must travel in text while the bytes are
+// uploaded and referenced exactly once.
+func attachmentAliasNote(media []resolvedMedia) string {
+	var parts []string
+	for _, m := range media {
+		var aliases []string
+		for _, alias := range m.Aliases {
+			alias = strings.TrimSpace(alias)
+			if alias != "" && alias != m.Filename && !containsString(aliases, alias) {
+				aliases = append(aliases, alias)
+			}
+		}
+		if len(aliases) == 0 && m.Occurrences <= 1 {
+			continue
+		}
+		desc := fmt.Sprintf("%q", m.Filename)
+		if len(aliases) > 0 {
+			desc += " (same content also referenced as " + fmt.Sprintf("%q", strings.Join(aliases, ", ")) + ")"
+		}
+		if m.Occurrences > 1 {
+			desc += fmt.Sprintf(" — identical content supplied %d times", m.Occurrences)
+		}
+		parts = append(parts, desc)
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return "[Attachment note: identical attachments were deduplicated; " + strings.Join(parts, "; ") + ".]"
+}
+
 // prepareTurnMedia resolves and validates the attachments of the current turn
 // before the request takes a pool lease. Local validation errors become HTTP
-// 400. Remote fetches and data-URI decoding run with bounded concurrency and
-// identical content is uploaded once.
+// 400. Remote fetches and data-URI decoding run with bounded concurrency and a
+// shared request budget enforced before allocations; identical content keeps
+// filename aliases and occurrence counts while uploading bytes once.
 func (s *Server) prepareTurnMedia(ctx context.Context, req *chatRequest) ([]resolvedMedia, error) {
 	atts := turnAttachments(req.Messages)
 	if len(atts) == 0 {
@@ -479,145 +701,167 @@ func (s *Server) prepareTurnMedia(ctx context.Context, req *chatRequest) ([]reso
 	if len(atts) > maxTurnMediaFiles {
 		return nil, invalidMedia("too many attachments in one turn: %d (max %d)", len(atts), maxTurnMediaFiles)
 	}
-	resolved := make([]resolvedMedia, len(atts))
-	errs := make([]error, len(atts))
-	sem := make(chan struct{}, mediaResolveConcurrency)
-	var wg sync.WaitGroup
-	for i := range atts {
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
-			select {
-			case sem <- struct{}{}:
-				defer func() { <-sem }()
-			case <-ctx.Done():
-				errs[i] = ctx.Err()
-				return
-			}
-			if ctx.Err() != nil {
-				errs[i] = ctx.Err()
-				return
-			}
-			resolved[i], errs[i] = resolveChatImage(ctx, atts[i], i+1)
-		}(i)
+	out, err := resolveMediaBatch(ctx, atts, newMediaBudget(maxTurnMediaTotal), mediaResolveConcurrency, true)
+	if err != nil {
+		return nil, err
 	}
-	wg.Wait()
-	for _, err := range errs {
-		if err != nil {
-			return nil, err
-		}
-	}
-	total := 0
-	out := make([]resolvedMedia, 0, len(resolved))
-	seen := make(map[[32]byte]bool, len(resolved))
-	for _, media := range resolved {
-		total += len(media.Data)
-		if total > maxTurnMediaTotal {
-			return nil, invalidMedia("attached files exceed the %d MB total limit", maxTurnMediaTotal>>20)
-		}
-		keyMaterial := make([]byte, 0, len(media.MediaType)+1+len(media.Data))
-		keyMaterial = append(keyMaterial, media.MediaType...)
-		keyMaterial = append(keyMaterial, 0)
-		keyMaterial = append(keyMaterial, media.Data...)
-		sum := sha256.Sum256(keyMaterial)
-		if seen[sum] {
-			continue
-		}
-		seen[sum] = true
-		out = append(out, media)
+	if totalResolvedBytes(out) > maxTurnMediaTotal {
+		return nil, invalidMedia("attached files exceed the %d MB total limit", maxTurnMediaTotal>>20)
 	}
 	return out, nil
 }
 
-func resolveChatImage(ctx context.Context, img chatImage, index int) (resolvedMedia, error) {
+// prepareHistoryMedia resolves earlier-turn attachments best-effort for a fresh
+// jam (first turn, account rotation, compaction or model/instruction change).
+// The current turn's attachments are already resolved and excluded; history
+// only gets whatever remains of the per-request memory budget.
+func (s *Server) prepareHistoryMedia(ctx context.Context, msgs []chatMessage, exclude []chatImage, current []resolvedMedia) []resolvedMedia {
+	excludeKeys := make(map[string]struct{}, len(exclude))
+	for _, a := range exclude {
+		excludeKeys[attachmentIdentityKey(a)] = struct{}{}
+	}
+	seen := make(map[string]struct{})
+	var atts []chatImage
+	for _, m := range msgs {
+		if m.Role != "user" && m.Role != "tool" {
+			continue
+		}
+		for _, a := range messageAttachments(m) {
+			key := attachmentIdentityKey(a)
+			if _, skip := excludeKeys[key]; skip {
+				continue
+			}
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
+			atts = append(atts, a)
+		}
+	}
+	if len(atts) > maxHistoryMediaFiles {
+		atts = atts[len(atts)-maxHistoryMediaFiles:]
+	}
+	if len(atts) == 0 {
+		return nil
+	}
+	remaining := maxTurnMediaTotal - totalResolvedBytes(current)
+	if remaining <= 0 {
+		return nil
+	}
+	out, err := resolveMediaBatch(ctx, atts, newMediaBudget(int64(remaining)), 2, false)
+	if err != nil {
+		log.Printf("chat: historical attachment resolution failed: %v", err)
+		return nil
+	}
+	return out
+}
+
+// freshJamMedia returns all attachments that must be attached to a new jam:
+// historical attachments first, then the current turn's attachments.
+func (s *Server) freshJamMedia(ctx context.Context, req *chatRequest) []resolvedMedia {
+	if req == nil {
+		return nil
+	}
+	if !req.historyMediaReady {
+		req.historyMediaReady = true
+		req.historyMedia = s.prepareHistoryMedia(ctx, req.Messages, turnAttachments(req.Messages), req.turnMedia)
+	}
+	if len(req.historyMedia) == 0 {
+		return req.turnMedia
+	}
+	out := make([]resolvedMedia, 0, len(req.historyMedia)+len(req.turnMedia))
+	out = append(out, req.historyMedia...)
+	out = append(out, req.turnMedia...)
+	return out
+}
+
+type resolvedSource struct {
+	Data         []byte
+	DeclaredType string
+	FallbackType string
+	IsRemote     bool
+}
+
+func loadAttachmentSource(ctx context.Context, img chatImage, index int, budget *mediaBudget) (resolvedSource, error) {
 	rawURL := strings.TrimSpace(img.URL)
-	label := "attachment"
+	label := "image"
 	if img.isFile() {
 		label = "file"
-	} else {
-		label = "image"
 	}
 	if rawURL == "" {
-		return resolvedMedia{}, invalidMedia("%s #%d has no URL or data", label, index)
+		return resolvedSource{}, invalidMedia("%s #%d has no URL or data", label, index)
 	}
 	lowerURL := strings.ToLower(rawURL)
 	if strings.HasPrefix(lowerURL, "file_id:") {
-		return resolvedMedia{}, invalidMedia("%s #%d references a hosted file_id (%s), which the gateway cannot download; send inline base64/data (file_data) or a public URL instead", label, index, strings.TrimSpace(rawURL[len("file_id:"):]))
+		return resolvedSource{}, invalidMedia("%s #%d references a hosted file_id (%s), which the gateway cannot download; send inline base64/data (file_data) or a public URL instead", label, index, strings.TrimSpace(rawURL[len("file_id:"):]))
 	}
 	if strings.HasPrefix(lowerURL, "unsupported://") {
-		return resolvedMedia{}, invalidMedia("%s #%d uses an unsupported attachment source %q", label, index, rawURL)
+		return resolvedSource{}, invalidMedia("%s #%d uses an unsupported attachment source %q", label, index, rawURL)
 	}
 	var (
 		data         []byte
-		declaredType = normalizeMimeType(img.MediaType)
-		uriType      string
-		remoteType   string
-		filename     = strings.TrimSpace(img.Filename)
+		fallbackType string
 		isRemote     bool
 	)
 	switch {
 	case strings.HasPrefix(lowerURL, "data:"):
-		mt, decoded, err := decodeDataURI(rawURL)
+		mt, decoded, err := decodeDataURIWithBudget(rawURL, budget)
 		if err != nil {
-			return resolvedMedia{}, invalidMedia("%s #%d: %v", label, index, err)
+			return resolvedSource{}, invalidMedia("%s #%d: %v", label, index, err)
 		}
-		uriType = normalizeMimeType(mt)
+		fallbackType = normalizeMimeType(mt)
 		data = decoded
 	case strings.HasPrefix(lowerURL, "http://"), strings.HasPrefix(lowerURL, "https://"):
-		body, contentType, err := fetchMediaURL(ctx, rawURL)
+		body, contentType, err := fetchMediaURLBudget(ctx, rawURL, budget)
 		if err != nil {
-			return resolvedMedia{}, invalidMedia("%s #%d: %v", label, index, err)
+			return resolvedSource{}, invalidMedia("%s #%d: %v", label, index, err)
 		}
 		data = body
-		remoteType = contentType
+		fallbackType = normalizeMimeType(contentType)
 		isRemote = true
-		if filename == "" {
-			if u, perr := url.Parse(rawURL); perr == nil {
-				if base := path.Base(u.Path); base != "" && base != "." && base != "/" {
-					filename = base
-				}
-			}
-		}
 	default:
-		return resolvedMedia{}, invalidMedia("%s #%d: unsupported URL scheme (use a data: URI or http(s) URL)", label, index)
+		return resolvedSource{}, invalidMedia("%s #%d: unsupported URL scheme (use a data: URI or http(s) URL)", label, index)
 	}
 	if len(data) == 0 {
-		return resolvedMedia{}, invalidMedia("%s #%d is empty", label, index)
+		return resolvedSource{}, invalidMedia("%s #%d is empty", label, index)
 	}
 	if len(data) > maxTurnMediaBytes {
-		return resolvedMedia{}, invalidMedia("%s #%d is %d MB; limit is %d MB", label, index, len(data)>>20, maxTurnMediaBytes>>20)
+		return resolvedSource{}, invalidMedia("%s #%d is %d MB; limit is %d MB", label, index, len(data)>>20, maxTurnMediaBytes>>20)
 	}
-	if img.isFile() {
-		hint := declaredType
-		if hint == "" {
-			if isRemote && remoteType != "" {
-				hint = normalizeMimeType(remoteType)
-			} else {
-				hint = uriType
+	return resolvedSource{
+		Data:         data,
+		DeclaredType: normalizeMimeType(img.MediaType),
+		FallbackType: fallbackType,
+		IsRemote:     isRemote,
+	}, nil
+}
+
+func finalizeResolvedMedia(img chatImage, index int, src resolvedSource) (resolvedMedia, error) {
+	filename := strings.TrimSpace(img.Filename)
+	if src.IsRemote && filename == "" {
+		if u, perr := url.Parse(strings.TrimSpace(img.URL)); perr == nil {
+			if base := path.Base(u.Path); base != "" && base != "." && base != "/" {
+				filename = base
 			}
 		}
-		// Generic files preserve the caller/remote declared type when it is a
-		// valid MIME type; only empty/octet-stream values fall back to sniffed
-		// bytes or the filename extension.
-		mediaType := resolveFileMediaType(hint, filename, data)
+	}
+	if img.isFile() {
+		hint := src.DeclaredType
+		if hint == "" {
+			hint = src.FallbackType
+		}
+		mediaType := resolveFileMediaType(hint, filename, src.Data)
 		if filename == "" {
 			filename = fmt.Sprintf("file-%d%s", index, mediaExtension(mediaType))
 		}
 		filename = sanitizeFilename(filename)
-		return resolvedMedia{Filename: filename, MediaType: mediaType, Data: data}, nil
+		return resolvedMedia{Filename: filename, MediaType: mediaType, Data: src.Data, Occurrences: 1}, nil
 	}
-	// Image content blocks must actually contain image bytes (SVG included).
-	// A caller-supplied MediaType is only a hint; it can never override bytes
-	// that are not an image or claim a different image format.
-	declared := declaredType
+	declared := src.DeclaredType
 	if declared == "" {
-		if isRemote {
-			declared = normalizeMimeType(remoteType)
-		} else {
-			declared = uriType
-		}
+		declared = src.FallbackType
 	}
-	mediaType, err := resolveImageMediaType(declared, data)
+	mediaType, err := resolveImageMediaType(declared, src.Data)
 	if err != nil {
 		return resolvedMedia{}, invalidMedia("image #%d: %v", index, err)
 	}
@@ -625,10 +869,28 @@ func resolveChatImage(ctx context.Context, img chatImage, index int) (resolvedMe
 		filename = fmt.Sprintf("image-%d%s", index, mediaExtension(mediaType))
 	}
 	filename = sanitizeFilename(filename)
-	return resolvedMedia{Filename: filename, MediaType: mediaType, Data: data}, nil
+	return resolvedMedia{Filename: filename, MediaType: mediaType, Data: src.Data, Occurrences: 1}, nil
+}
+
+func resolveChatImage(ctx context.Context, img chatImage, index int, budget *mediaBudget) (resolvedMedia, error) {
+	if budget == nil {
+		budget = newMediaBudget(maxTurnMediaTotal)
+	}
+	src, err := loadAttachmentSource(ctx, img, index, budget)
+	if err != nil {
+		return resolvedMedia{}, err
+	}
+	return finalizeResolvedMedia(img, index, src)
 }
 
 func decodeDataURI(uri string) (mediaType string, data []byte, err error) {
+	return decodeDataURIWithBudget(uri, newMediaBudget(maxTurnMediaTotal))
+}
+
+func decodeDataURIWithBudget(uri string, budget *mediaBudget) (mediaType string, data []byte, err error) {
+	if budget == nil {
+		budget = newMediaBudget(maxTurnMediaTotal)
+	}
 	comma := strings.IndexByte(uri, ',')
 	if comma < 0 {
 		return "", nil, errors.New("malformed data URI")
@@ -649,6 +911,21 @@ func decodeDataURI(uri string) (mediaType string, data []byte, err error) {
 		}
 	}
 	if isBase64 {
+		nonWS := 0
+		for i := 0; i < len(payload); i++ {
+			switch payload[i] {
+			case ' ', '\t', '\r', '\n':
+			default:
+				nonWS++
+			}
+		}
+		decodedBound := base64.StdEncoding.DecodedLen(nonWS)
+		if decodedBound > maxTurnMediaBytes+2 {
+			return "", nil, fmt.Errorf("data URI exceeds %d MB limit", maxTurnMediaBytes>>20)
+		}
+		if rerr := budget.reserve(decodedBound); rerr != nil {
+			return "", nil, rerr
+		}
 		clean := strings.Map(func(r rune) rune {
 			switch r {
 			case ' ', '\t', '\r', '\n':
@@ -663,11 +940,24 @@ func decodeDataURI(uri string) (mediaType string, data []byte, err error) {
 		if err != nil {
 			return "", nil, fmt.Errorf("invalid base64 data URI: %w", err)
 		}
+		if len(data) > maxTurnMediaBytes {
+			return "", nil, fmt.Errorf("data URI exceeds %d MB limit", maxTurnMediaBytes>>20)
+		}
 		return mediaType, data, nil
+	}
+	reserve := len(payload)
+	if reserve > maxTurnMediaBytes {
+		reserve = maxTurnMediaBytes
+	}
+	if rerr := budget.reserve(reserve); rerr != nil {
+		return "", nil, rerr
 	}
 	decoded, err := url.PathUnescape(payload)
 	if err != nil {
 		return "", nil, fmt.Errorf("invalid percent-encoded data URI: %w", err)
+	}
+	if len(decoded) > maxTurnMediaBytes {
+		return "", nil, fmt.Errorf("data URI exceeds %d MB limit", maxTurnMediaBytes>>20)
 	}
 	return mediaType, []byte(decoded), nil
 }
@@ -802,6 +1092,13 @@ func newMediaHTTPClient() *http.Client {
 // validation happens in resolveChatImage so both images and generic files can
 // share the SSRF and size guards.
 func fetchMediaURL(ctx context.Context, rawURL string) ([]byte, string, error) {
+	return fetchMediaURLBudget(ctx, rawURL, newMediaBudget(maxTurnMediaTotal))
+}
+
+// fetchMediaURLBudget streams the response in small chunks, charging the
+// request-wide memory budget before each chunk is appended so concurrent
+// downloads can never exceed the total attachment limit.
+func fetchMediaURLBudget(ctx context.Context, rawURL string, budget *mediaBudget) ([]byte, string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return nil, "", err
@@ -816,14 +1113,29 @@ func fetchMediaURL(ctx context.Context, rawURL string) ([]byte, string, error) {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
 		return nil, "", fmt.Errorf("fetch attachment: HTTP %d", resp.StatusCode)
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxTurnMediaBytes+1))
-	if err != nil {
-		return nil, "", fmt.Errorf("read attachment: %w", err)
+	var buf bytes.Buffer
+	chunk := make([]byte, 32<<10)
+	total := 0
+	for {
+		n, rerr := resp.Body.Read(chunk)
+		if n > 0 {
+			if total+n > maxTurnMediaBytes {
+				return nil, "", fmt.Errorf("attachment exceeds %d MB limit", maxTurnMediaBytes>>20)
+			}
+			if berr := budget.reserve(n); berr != nil {
+				return nil, "", berr
+			}
+			buf.Write(chunk[:n])
+			total += n
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			return nil, "", fmt.Errorf("read attachment: %w", rerr)
+		}
 	}
-	if len(data) > maxTurnMediaBytes {
-		return nil, "", fmt.Errorf("attachment exceeds %d MB limit", maxTurnMediaBytes>>20)
-	}
-	return data, strings.TrimSpace(resp.Header.Get("Content-Type")), nil
+	return buf.Bytes(), strings.TrimSpace(resp.Header.Get("Content-Type")), nil
 }
 
 // validateRemoteImage verifies both the declared Content-Type and the actual
@@ -883,20 +1195,73 @@ func resolveImageMediaType(declared string, data []byte) (string, error) {
 	return actual, nil
 }
 
+func mediaTypeByExtension(ext string) string {
+	switch strings.ToLower(ext) {
+	case ".json":
+		return "application/json"
+	case ".md", ".markdown":
+		return "text/markdown"
+	case ".csv":
+		return "text/csv"
+	case ".tsv":
+		return "text/tab-separated-values"
+	case ".yaml", ".yml":
+		return "application/yaml"
+	case ".xml":
+		return "application/xml"
+	case ".html", ".htm":
+		return "text/html"
+	case ".css":
+		return "text/css"
+	case ".js", ".mjs":
+		return "text/javascript"
+	case ".svg":
+		return "image/svg+xml"
+	case ".txt", ".log":
+		return "text/plain"
+	}
+	if byMime := normalizeMimeType(mime.TypeByExtension(strings.ToLower(ext))); byMime != "" {
+		return byMime
+	}
+	return ""
+}
+
+func preferExtensionOverTextSniff(extType string) bool {
+	return extType == "application/json" || extType == "application/xml" ||
+		extType == "application/yaml" || strings.HasPrefix(extType, "text/")
+}
+
 func resolveFileMediaType(declared, filename string, data []byte) string {
 	mt := normalizeMimeType(declared)
-	if mt == "" || mt == "application/octet-stream" {
-		sniffed := sniffAttachmentMediaType(data)
-		if sniffed != "" && sniffed != "application/octet-stream" {
+	if mt != "" && mt != "application/octet-stream" {
+		return mt
+	}
+	sniffed := sniffAttachmentMediaType(data)
+	extType := mediaTypeByExtension(path.Ext(filename))
+	switch {
+	case sniffed == "" || sniffed == "application/octet-stream":
+		if extType != "" {
+			mt = extType
+		} else if sniffed != "" {
 			mt = sniffed
-		} else if ext := strings.ToLower(path.Ext(filename)); ext != "" {
-			if byExt := normalizeMimeType(mime.TypeByExtension(ext)); byExt != "" {
-				mt = byExt
-			}
 		}
+	case sniffed == "text/plain":
+		// http.DetectContentType labels JSON, Markdown, CSV and similar textual
+		// formats as text/plain; the explicit extension mapping restores them.
+		if extType != "" && preferExtensionOverTextSniff(extType) {
+			mt = extType
+		} else {
+			mt = sniffed
+		}
+	default:
+		mt = sniffed
 	}
 	if mt == "" {
-		mt = "application/octet-stream"
+		if extType != "" {
+			mt = extType
+		} else {
+			mt = "application/octet-stream"
+		}
 	}
 	return mt
 }
@@ -1075,9 +1440,11 @@ func sanitizeFilename(name string) string {
 }
 
 // uploadTurnMedia uploads resolved attachments with the account's org API key
-// and returns the file references expected by send/create endpoints. Uploads
-// run with bounded concurrency, preserve input order, and identical content is
-// uploaded once.
+// and returns unique file references expected by send/create endpoints. Uploads
+// run with bounded concurrency and identical content is PUT once. Duplicate
+// fileId entries are rejected by Capy, so aliases and occurrence counts stay in
+// resolvedMedia and are conveyed via attachmentAliasNote instead of repeated
+// file descriptors.
 func (s *Server) uploadTurnMedia(ctx context.Context, apiKey string, media []resolvedMedia) ([]uploadedTurnFile, error) {
 	if len(media) == 0 {
 		return nil, nil
@@ -1086,63 +1453,83 @@ func (s *Server) uploadTurnMedia(ctx context.Context, apiKey string, media []res
 		return nil, errors.New("attachment upload requires an account with an org API key")
 	}
 	pub := s.publicClient(apiKey)
-	files := make([]uploadedTurnFile, len(media))
-	errs := make([]error, len(media))
-	// Deduplicate identical content within the upload batch.
-	type task struct {
-		index int
+	type uploadResult struct {
+		file uploadedTurnFile
+		err  error
+	}
+	results := make(map[[32]byte]uploadResult)
+	var unique []struct {
+		key   [32]byte
 		media resolvedMedia
 	}
-	tasks := make([]task, 0, len(media))
-	seen := make(map[[32]byte]int, len(media))
-	dupes := make(map[int]int)
-	for i, m := range media {
-		sum := sha256.Sum256(append(append([]byte(m.MediaType), 0), m.Data...))
-		if first, ok := seen[sum]; ok {
-			dupes[i] = first
+	for _, m := range media {
+		sum := mediaContentDigest(m.MediaType, m.Data)
+		if _, ok := results[sum]; ok {
 			continue
 		}
-		seen[sum] = i
-		tasks = append(tasks, task{index: i, media: m})
+		results[sum] = uploadResult{}
+		unique = append(unique, struct {
+			key   [32]byte
+			media resolvedMedia
+		}{key: sum, media: m})
 	}
 	sem := make(chan struct{}, mediaUploadConcurrency)
 	var wg sync.WaitGroup
-	for _, t := range tasks {
+	var mu sync.Mutex
+	for _, t := range unique {
 		wg.Add(1)
-		go func(t task) {
+		go func(t struct {
+			key   [32]byte
+			media resolvedMedia
+		}) {
 			defer wg.Done()
 			select {
 			case sem <- struct{}{}:
 				defer func() { <-sem }()
 			case <-ctx.Done():
-				errs[t.index] = ctx.Err()
+				mu.Lock()
+				results[t.key] = uploadResult{err: ctx.Err()}
+				mu.Unlock()
 				return
 			}
 			if ctx.Err() != nil {
-				errs[t.index] = ctx.Err()
+				mu.Lock()
+				results[t.key] = uploadResult{err: ctx.Err()}
+				mu.Unlock()
 				return
 			}
 			f, err := pub.UploadFile(ctx, t.media.Filename, t.media.MediaType, t.media.Data)
+			mu.Lock()
 			if err != nil {
-				errs[t.index] = fmt.Errorf("upload %s: %w", t.media.Filename, err)
-				return
+				results[t.key] = uploadResult{err: fmt.Errorf("upload %s: %w", t.media.Filename, err)}
+			} else {
+				results[t.key] = uploadResult{file: uploadedTurnFile{
+					FileID: f.FileID, Name: t.media.Filename, MediaType: t.media.MediaType, SizeBytes: int64(len(t.media.Data)),
+				}}
 			}
-			files[t.index] = uploadedTurnFile{
-				FileID: f.FileID, Name: t.media.Filename, MediaType: t.media.MediaType, SizeBytes: int64(len(t.media.Data)),
-			}
+			mu.Unlock()
 		}(t)
 	}
 	wg.Wait()
-	for i := range dupes {
-		files[i] = files[dupes[i]]
-	}
-	for i := 0; i < len(media); i++ {
-		if errs[i] != nil {
-			return nil, errs[i]
+	out := make([]uploadedTurnFile, 0, len(unique))
+	seen := make(map[[32]byte]bool, len(unique))
+	for _, m := range media {
+		sum := mediaContentDigest(m.MediaType, m.Data)
+		if seen[sum] {
+			continue
 		}
-		if files[i].FileID == "" {
-			return nil, fmt.Errorf("upload %s: empty file reference", media[i].Filename)
+		seen[sum] = true
+		res := results[sum]
+		if res.err != nil {
+			return nil, res.err
 		}
+		if res.file.FileID == "" {
+			return nil, fmt.Errorf("upload %s: empty file reference", m.Filename)
+		}
+		base := res.file
+		base.Name = m.Filename
+		base.MediaType = m.MediaType
+		out = append(out, base)
 	}
-	return files, nil
+	return out, nil
 }
