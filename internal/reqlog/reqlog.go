@@ -130,13 +130,16 @@ type Event struct {
 	// client, when the last content chunk arrived, the largest gap between
 	// content chunks, public-SSE reconnects, and whether all content arrived
 	// as one block (no visible incremental stream).
-	ContentChunks     int   `json:"content_chunks,omitempty"`
-	ReasoningChunks   int   `json:"reasoning_chunks,omitempty"`
-	LastContentMs     int64 `json:"last_content_ms,omitempty"`
-	StreamGapMs       int64 `json:"stream_gap_ms,omitempty"`
-	StreamReconnects  int   `json:"stream_reconnects,omitempty"`
-	StreamOneBlock    bool  `json:"stream_one_block,omitempty"`
-	StreamDivergences int   `json:"stream_divergences,omitempty"`
+	ContentChunks    int   `json:"content_chunks,omitempty"`
+	ReasoningChunks  int   `json:"reasoning_chunks,omitempty"`
+	LastContentMs    int64 `json:"last_content_ms,omitempty"`
+	StreamGapMs      int64 `json:"stream_gap_ms,omitempty"`
+	StreamReconnects int   `json:"stream_reconnects,omitempty"`
+	StreamOneBlock   bool  `json:"stream_one_block,omitempty"`
+	// StreamBurst is true when visible content arrived as one short burst
+	// (all chunks within ~100ms) instead of an incremental stream.
+	StreamBurst       bool `json:"stream_burst,omitempty"`
+	StreamDivergences int  `json:"stream_divergences,omitempty"`
 	// Attempts counts how many accounts were tried before this one answered.
 	Attempts int `json:"attempts,omitempty"`
 
@@ -209,6 +212,7 @@ type ModelStats struct {
 	ContentChunksTotal int64 `json:"content_chunks_total"`
 	ReasoningChunks    int64 `json:"reasoning_chunks_total"`
 	OneBlockTurns      int64 `json:"one_block_turns"`
+	BurstTurns         int64 `json:"burst_turns"`
 	ReconnectsTotal    int64 `json:"reconnects_total"`
 	DivergencesTotal   int64 `json:"divergences_total"`
 }
@@ -231,6 +235,7 @@ type LifetimeModelStats struct {
 	ContentChunksTotal uint64 `json:"content_chunks_total"`
 	ReasoningChunks    uint64 `json:"reasoning_chunks_total"`
 	OneBlockTurns      uint64 `json:"one_block_turns"`
+	BurstTurns         uint64 `json:"burst_turns"`
 	ReconnectsTotal    uint64 `json:"reconnects_total"`
 	DivergencesTotal   uint64 `json:"divergences_total"`
 }
@@ -248,11 +253,13 @@ type LifetimeKeyStats struct {
 // the process. Prometheus _total metrics must use these, not the recent-ring
 // window statistics in Snapshot.
 type LifetimeStats struct {
-	Completed uint64                        `json:"completed"`
-	Succeeded uint64                        `json:"succeeded"`
-	Failed    uint64                        `json:"failed"`
-	ByKey     map[string]LifetimeKeyStats   `json:"by_key,omitempty"`
-	ByModel   map[string]LifetimeModelStats `json:"by_model,omitempty"`
+	Completed   uint64                        `json:"completed"`
+	Succeeded   uint64                        `json:"succeeded"`
+	Failed      uint64                        `json:"failed"`
+	BurstTurns  uint64                        `json:"burst_turns"`
+	StreamTurns uint64                        `json:"stream_turns"`
+	ByKey       map[string]LifetimeKeyStats   `json:"by_key,omitempty"`
+	ByModel     map[string]LifetimeModelStats `json:"by_model,omitempty"`
 }
 
 type keyLifetime struct {
@@ -272,6 +279,7 @@ type modelLifetime struct {
 	contentChunks   atomic.Uint64
 	reasoningChunks atomic.Uint64
 	oneBlockTurns   atomic.Uint64
+	burstTurns      atomic.Uint64
 	reconnects      atomic.Uint64
 	divergences     atomic.Uint64
 }
@@ -305,6 +313,8 @@ type Snapshot struct {
 	CacheReadTokens     int64                 `json:"cache_read_tokens"`
 	CacheHitRate        float64               `json:"cache_hit_rate"`
 	ContextUsedAvg      float64               `json:"context_used_avg,omitempty"`
+	StreamTurns         int64                 `json:"stream_turns,omitempty"`
+	StreamBurstTurns    int64                 `json:"stream_burst_turns,omitempty"`
 	ByKey               map[string]KeyStats   `json:"by_key,omitempty"`
 	ByModel             map[string]ModelStats `json:"by_model,omitempty"`
 	Recent              []Event               `json:"recent"`
@@ -327,11 +337,13 @@ type Recorder struct {
 
 	inFlight int64
 
-	lifetimeCompleted atomic.Uint64
-	lifetimeSucceeded atomic.Uint64
-	lifetimeFailed    atomic.Uint64
-	lifetimeByKey     map[string]*keyLifetime
-	lifetimeByModel   map[string]*modelLifetime
+	lifetimeCompleted   atomic.Uint64
+	lifetimeSucceeded   atomic.Uint64
+	lifetimeFailed      atomic.Uint64
+	lifetimeBurstTurns  atomic.Uint64
+	lifetimeStreamTurns atomic.Uint64
+	lifetimeByKey       map[string]*keyLifetime
+	lifetimeByModel     map[string]*modelLifetime
 
 	archive *archiveWriter
 }
@@ -402,6 +414,12 @@ func (r *Recorder) Record(e Event) {
 	} else {
 		r.lifetimeFailed.Add(1)
 	}
+	if e.Stream {
+		r.lifetimeStreamTurns.Add(1)
+	}
+	if e.Stream && e.StreamBurst {
+		r.lifetimeBurstTurns.Add(1)
+	}
 	if e.Model != "" {
 		ml := r.modelLifetimeLocked(e.Model)
 		ml.requests.Add(1)
@@ -425,6 +443,9 @@ func (r *Recorder) Record(e Event) {
 			}
 			if e.StreamOneBlock {
 				ml.oneBlockTurns.Add(1)
+			}
+			if e.StreamBurst {
+				ml.burstTurns.Add(1)
 			}
 			if e.StreamReconnects > 0 {
 				ml.reconnects.Add(uint64(e.StreamReconnects))
@@ -533,9 +554,11 @@ func (r *Recorder) Lifetime() LifetimeStats {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	out := LifetimeStats{
-		Completed: r.lifetimeCompleted.Load(),
-		Succeeded: r.lifetimeSucceeded.Load(),
-		Failed:    r.lifetimeFailed.Load(),
+		Completed:   r.lifetimeCompleted.Load(),
+		Succeeded:   r.lifetimeSucceeded.Load(),
+		Failed:      r.lifetimeFailed.Load(),
+		BurstTurns:  r.lifetimeBurstTurns.Load(),
+		StreamTurns: r.lifetimeStreamTurns.Load(),
 	}
 	if len(r.lifetimeByKey) > 0 {
 		out.ByKey = make(map[string]LifetimeKeyStats, len(r.lifetimeByKey))
@@ -564,6 +587,7 @@ func (r *Recorder) Lifetime() LifetimeStats {
 				ContentChunksTotal: ml.contentChunks.Load(),
 				ReasoningChunks:    ml.reasoningChunks.Load(),
 				OneBlockTurns:      ml.oneBlockTurns.Load(),
+				BurstTurns:         ml.burstTurns.Load(),
 				ReconnectsTotal:    ml.reconnects.Load(),
 				DivergencesTotal:   ml.divergences.Load(),
 			}
@@ -626,6 +650,7 @@ func (r *Recorder) Snapshot() Snapshot {
 		contentChunk int64
 		reasonChunk  int64
 		oneBlock     int64
+		burst        int64
 		reconnects   int64
 		divergences  int64
 	}
@@ -642,7 +667,9 @@ func (r *Recorder) Snapshot() Snapshot {
 				acc.ok++
 			}
 			acc.durSum += e.DurationMs
-			if e.TTFTMs > 0 {
+			// TTFT only applies to streaming turns; a non-streaming turn's
+			// "first token" is just its whole-body latency.
+			if e.Stream && e.TTFTMs > 0 {
 				acc.ttfts = append(acc.ttfts, float64(e.TTFTMs))
 			}
 			if e.CacheInputTokens > 0 {
@@ -656,6 +683,9 @@ func (r *Recorder) Snapshot() Snapshot {
 				acc.reasonChunk += int64(e.ReasoningChunks)
 				if e.StreamOneBlock {
 					acc.oneBlock++
+				}
+				if e.StreamBurst {
+					acc.burst++
 				}
 				acc.reconnects += int64(e.StreamReconnects)
 				acc.divergences += int64(e.StreamDivergences)
@@ -673,7 +703,13 @@ func (r *Recorder) Snapshot() Snapshot {
 		if e.TTFBMs > 0 {
 			ttfbs = append(ttfbs, float64(e.TTFBMs))
 		}
-		if e.TTFTMs > 0 {
+		if e.Stream {
+			out.StreamTurns++
+			if e.StreamBurst {
+				out.StreamBurstTurns++
+			}
+		}
+		if e.Stream && e.TTFTMs > 0 {
 			ttfts = append(ttfts, float64(e.TTFTMs))
 		}
 		if e.FirstFrameMs > 0 {
@@ -721,6 +757,7 @@ func (r *Recorder) Snapshot() Snapshot {
 				ContentChunksTotal: acc.contentChunk,
 				ReasoningChunks:    acc.reasonChunk,
 				OneBlockTurns:      acc.oneBlock,
+				BurstTurns:         acc.burst,
 				ReconnectsTotal:    acc.reconnects,
 				DivergencesTotal:   acc.divergences,
 			}

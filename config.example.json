@@ -60,7 +60,11 @@
     "plain_text_directive": true,
     "prewarm_jams": 0,
     "prewarm_model": "",
-    "usage_fetch_timeout": "4s"
+    "usage_fetch_timeout": "4s",
+    "streaming_usage_wait": "1500ms",
+    "tools_mode": "envelope",
+    "compact_warn_tokens": 200000,
+    "cache_metrics": true
   },
 
   "models": {
@@ -80,7 +84,9 @@
     "enabled": true,
     "url": "wss://realtime-production.cloud.capy.ai/realtime",
     "persistent": true,
-    "subscribe_wait": "0s",
+    "subscribe_wait": "800ms",
+    "unsubscribe_delay": "5m",
+    "keepalive_interval": "30s",
     "terminal_only_models": ["deepseek/"]
   },
 
@@ -90,6 +96,7 @@
     "worktree_base": "",
     "worktree_ttl": "24h",
     "worktree_max_mb": 1024,
-    "randomize_name": true
+    "randomize_name": true,
+    "verbose_logs": false
   }
 }

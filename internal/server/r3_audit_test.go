@@ -466,8 +466,8 @@ func TestR3PrepareChatValidationBeforeMediaFetch(t *testing.T) {
 }
 
 func TestR3StreamingUsageWaitAndCollectorSemaphore(t *testing.T) {
-	if got := config.Defaults().Upstream.StreamingUsageWait.Std(); got != 0 {
-		t.Fatalf("default streaming usage wait = %s, want 0", got)
+	if got := config.Defaults().Upstream.StreamingUsageWait.Std(); got != 1500*time.Millisecond {
+		t.Fatalf("default streaming usage wait = %s, want 1.5s", got)
 	}
 	cfg := config.Defaults()
 	cfg.Upstream.StreamingUsageWait = config.Duration(15 * time.Millisecond)

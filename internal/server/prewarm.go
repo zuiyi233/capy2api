@@ -18,6 +18,11 @@ type prewarmJam struct {
 	ID        string
 	Cursor    string
 	CreatedAt time.Time
+	// unsub releases the placeholder realtime subscription taken when the jam
+	// was warmed. The upstream subscription itself survives for
+	// realtime.unsubscribe_delay, so a real turn subscribing the same jam hits
+	// the hub's already-subscribed fast path.
+	unsub func()
 }
 
 func prewarmKey(acc *store.Account, org, model string) string {
@@ -39,6 +44,9 @@ func (s *Server) takePrewarm(acc *store.Account, org, model string) *prewarmJam 
 		if time.Since(entry.CreatedAt) <= prewarmJamTTL {
 			s.pwJams[key] = list
 			return &entry
+		}
+		if entry.unsub != nil {
+			entry.unsub()
 		}
 	}
 	s.pwJams[key] = list
@@ -140,9 +148,26 @@ func (s *Server) createPrewarm(acc *store.Account, jwt, org, model, key string) 
 	}
 	cursor := finalCursor
 	entry := prewarmJam{ID: jam.ID, Cursor: cursor, CreatedAt: time.Now()}
+	// Hold a placeholder realtime subscription so the jam is already subscribed
+	// on the shared socket when a real turn claims it (zero subscribe wait).
+	if s.cfg.Realtime.Enabled && s.auth != nil {
+		if hub := s.realtimeHub(acc); hub != nil {
+			subCtx, subCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			sub, subErr := hub.Subscribe(subCtx, jam.ID)
+			subCancel()
+			if subErr == nil {
+				entry.unsub = sub.Cancel
+			} else {
+				log.Printf("prewarm: placeholder realtime subscribe failed jam=%s: %v", jam.ID, subErr)
+			}
+		}
+	}
 	s.pwMu.Lock()
 	if s.cfg.Upstream.PrewarmJams <= 0 {
 		s.pwMu.Unlock()
+		if entry.unsub != nil {
+			entry.unsub()
+		}
 		return
 	}
 	list := s.pwJams[key]
@@ -150,10 +175,14 @@ func (s *Server) createPrewarm(acc *store.Account, jwt, org, model, key string) 
 	for _, e := range list {
 		if time.Since(e.CreatedAt) <= prewarmJamTTL {
 			kept = append(kept, e)
+		} else if e.unsub != nil {
+			e.unsub()
 		}
 	}
 	if len(kept) < s.cfg.Upstream.PrewarmJams {
 		kept = append(kept, entry)
+	} else if entry.unsub != nil {
+		entry.unsub()
 	}
 	s.pwJams[key] = kept
 	s.pwMu.Unlock()

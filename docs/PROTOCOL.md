@@ -1122,3 +1122,59 @@ Capy agent 的内置工具与 OpenAI 客户端 `tools` 不是同一体系，因�
 默认 `streaming_usage_wait=0` 时若上游流内无 usage，客户端流内 usage 可能为 0（异步日志/指标仍补记）；
 `realtime/hub.go` 延迟退订在持锁路径写上游 subscribe/unsubscribe（单测通过，未做高并发压测）；
 附件超大文件边界（20MB/40MB）仍仅单测；全量 `go test -race ./...` 已在本地通过。
+
+---
+
+## 12. 流式提前收尾、usage 采集、原生工具桥接与常驻实时连接（2026-12-26）
+
+### 12.1 指令改写与回合提前收尾
+
+- **message_user 交付指令**：`plainTextInstruction` 改为要求模型直接调用 `message_user`，`state="final"`，
+  完整回答放在 `text` 字段，并声明普通 text 不交付给用户、不得调用其他工具/命令/文件。此前“只用文本回答、
+  不要工具”的写法会被 Capy `delivery_reminder` 拒绝并补跑第二个 `message_user` 回合，平白多 4–6s。
+  162 真机探针：particle 14.4s→4.9s（首字 10.3s→3.95s），deepseek 7.95s，glm 5.58s，均单回合直达。
+- **流式早收尾**：realtime `run-end` 到达后等待 `earlyFinishGrace=250ms` 让残留 delta 落地，若已有内容交付
+  则取消 public SSE 流并返回成功（`markCursorResync`），不再空等 public 流直到上游超时。公开 SSE 对最终答案
+  从不发 `done` 帧，这是旧路径“正文完成后还等 5–6s”的根因。
+- **new jam 订阅顺序**：新建 jam 不再在 `CreateJam` 前 `announceJam(preJamID)`；jam 不存在时 subscribe 不会
+  ack，旧顺序必然触发 `subscribe retry ... ack not received`。改为 `CreateJam` 返回后再 `announceJam`，同时
+  `realtime.subscribe_wait` 默认 0→800ms。
+- **预热占位订阅**：`createPrewarm` 在 jam ready 后立刻 `hub.Subscribe(jamID)` 持有占位订阅，真实请求
+  `takePrewarm` 时先释放占位再发消息；上游订阅在 `realtime.unsubscribe_delay`（默认 5m）内保持，真实回合
+  走 hub 已订阅快路径。
+
+### 12.2 流式 usage 采集
+
+- realtime `turn-end` 的 `eventId` 即已提交 assistant 事件 ID：`earlyStream` 记录
+  `terminalEventID/turnOutcome`，流式 `include_usage` 走 `fetchTurnUsageBoundedForEvent`，在
+  `upstream.streaming_usage_wait`（默认 1500ms，可按模型前缀 `streaming_usage_wait_by_model` 覆盖）内查
+  `ListEvents(limit=20)` 并按 eventId 精确取 usage；带 eventId 时**不再猜测其他 assistant 事件**，避免把
+  同一回合更早的拒答/计划消息用量算到本次请求。公开流内无 usage 时客户端 usage 由该有界补查提供。
+
+### 12.3 原生 tool_use 桥接（`tools_mode`）
+
+- 默认 `upstream.tools_mode="envelope"`：沿用 JSON envelope 提示词（仍改为 `message_user state=final` 交付）。
+- `tools_mode="native"`（或请求体 `tools_mode`/`client_tools` 字段）：指令要求模型使用原生 tool-calling
+  调用客户端工具，失败时回退 message_user 文本内 JSON envelope。
+- 两条捕获通道：realtime `llm-event` 的 `tool-call` delta，以及轮询 assistant payload 的 `tool_use` block；
+  经 `nativeToolResolver` 按精确名→小写→族（bash/shell→command、read/view→read、edit/replace→edit、
+  write/create→write、grep/search→search、list→list）唯一匹配到客户端声明的工具，跳过 Capy 内置保留工具
+  （`message_user`/`end_turn`/`update_plan`/`update_todo_list`/`request_user_input`）。参数经别名归一
+  （`cmd/script/input→command`、`path/file→file_path`、`old_str→old_string` 等；bare string 绑定到唯一
+  required 字段），required 缺失/空白/null 直接拒绝。按事件键与参数签名去重，避免 realtime 与轮询重复计数。
+- 回合结束时将捕获的调用渲染为 `{"capy_tool_call":...}` / `{"capy_tool_calls":[...]}` 交给现有
+  `toolGate`，因此 OpenAI Chat / Anthropic Messages / Responses 三个适配器输出的都是标准 `tool_calls`，
+  正文不会泄漏 envelope JSON。未知工具名与内置工具静默忽略。
+
+### 12.4 指标与日志口径
+
+- TTFT 只统计流式请求（`reqlog`：`TTFTSamples`/`ByModel.TTFT` 加 `e.Stream &&` 条件；非流式不写 TTFT）。
+- 新增 `stream_turns`、`stream_burst_turns`（`Snapshot`、`LifetimeStats`、Prometheus
+  `capy2api_stream_burst_turns_total` / `capy2api_model_stream_burst_turns_total`）与
+  `stream_diagnostics.burst_turns`；一次流式正文只有 1 个 chunk 或首末 chunk 间隔 ≤100ms 记为 burst。
+- 账号池 `sticky_wait_instant` 单独统计“命中粘性亲和但无需等待”的次数；`sticky_wait_*` 只在真正等待路径累加。
+- `device_tunnel.verbose_logs` 默认 false：隧道控制帧除 open/close 外不再逐帧打日志（旧版每秒打印
+  `<- ping` 刷满 syslog）；`session-config` 仅保留一行脱敏日志。
+- `realtime.keepalive_interval` 默认 30s：`StartRealtimeKeepalive` 启动时为每个已登录账号建 hub 并后台拨号，
+  每 30s 补建新账号；`Hub.keepaliveOnce` 无连接时后台拨号、有连接时 `Ping` 并在失败时 `connLost`，避免
+  半开连接拖到真实回合才暴露。

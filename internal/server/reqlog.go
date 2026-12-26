@@ -46,6 +46,7 @@ type trace struct {
 	streamGapMs       int64
 	streamReconnects  int
 	streamOneBlock    bool
+	streamBurst       bool
 	streamDivergences int
 	requestID         string
 	idleGapMs         int64
@@ -120,6 +121,7 @@ func (t *trace) setStreamStats(st earlyStreamStats) {
 	t.streamGapMs = st.MaxContentGap.Milliseconds()
 	t.streamReconnects = st.PubReconnects
 	t.streamOneBlock = st.OneBlock
+	t.streamBurst = st.Burst
 	t.streamDivergences = st.Divergences
 	t.mu.Unlock()
 }
@@ -294,6 +296,7 @@ func (s *Server) recordChatRequest(next http.HandlerFunc) http.HandlerFunc {
 				StreamGapMs:        t.streamGapMs,
 				StreamReconnects:   t.streamReconnects,
 				StreamOneBlock:     t.streamOneBlock,
+				StreamBurst:        t.streamBurst,
 				StreamDivergences:  t.streamDivergences,
 			}
 			t.mu.Unlock()
@@ -311,7 +314,8 @@ func (s *Server) recordChatRequest(next http.HandlerFunc) http.HandlerFunc {
 			if !lastContent.IsZero() {
 				ev.LastContentMs = lastContent.Sub(start).Milliseconds()
 			}
-			if !firstToken.IsZero() {
+			if !firstToken.IsZero() && t.stream {
+				// TTFT is only meaningful when tokens stream to the client.
 				ev.TTFTMs = firstToken.Sub(start).Milliseconds()
 			}
 			if !firstFrame.IsZero() {

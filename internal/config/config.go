@@ -193,12 +193,19 @@ type Config struct {
 		// StreamingUsageWait bounds the synchronous usage lookup placed before a
 		// streaming terminal frame when a client requested usage (OpenAI
 		// include_usage, Anthropic message_delta, Responses response.completed).
-		// 0 (the default) removes this tail-latency wait; the post-turn cache
-		// collector still records usage asynchronously.
+		// The lookup is normally one app-API events query right after the turn
+		// commits; 0 disables the synchronous lookup and leaves usage to the
+		// async collector.
 		StreamingUsageWait Duration `json:"streaming_usage_wait,omitempty"`
 		// StreamingUsageWaitByModel overrides StreamingUsageWait by model id or
 		// prefix; the longest matching prefix wins.
 		StreamingUsageWaitByModel map[string]Duration `json:"streaming_usage_wait_by_model,omitempty"`
+		// ToolsMode selects how client tools are bridged: "envelope" (default;
+		// prompt-level JSON envelope parsed by the gateway) or "native" (ask the
+		// model to call the client tools directly; native tool_use blocks are
+		// still mapped through the declared catalog and emitted as standard
+		// tool_calls). Requests may override it with tools_mode/client_tools.
+		ToolsMode string `json:"tools_mode,omitempty"`
 	} `json:"upstream"`
 
 	Models struct {
@@ -255,6 +262,10 @@ type Config struct {
 		// WorktreeMaxMB caps the total bytes the file RPCs may store; writes
 		// beyond it are refused instead of filling the host disk. 0 = no cap.
 		WorktreeMaxMB int `json:"worktree_max_mb"`
+		// VerboseLogs logs every inbound tunnel control frame (ping, credit,
+		// ...). Off by default: Capy pings and credits every few seconds and
+		// those lines drowned out useful logs.
+		VerboseLogs bool `json:"verbose_logs,omitempty"`
 	} `json:"device_tunnel"`
 
 	// Realtime controls the early token stream. When enabled, the gateway
@@ -276,6 +287,15 @@ type Config struct {
 		// text-delta prose is ignored in favour of the terminal message_user
 		// answer. An explicit empty list [] disables the suppression.
 		TerminalOnlyModels []string `json:"terminal_only_models,omitempty"`
+		// UnsubscribeDelay is how long an unused jam subscription is kept on the
+		// shared socket before the upstream unsubscribe is sent. A longer grace
+		// keeps warm sessions subscribed between turns so the next turn does not
+		// race a fresh subscribe against the first delta.
+		UnsubscribeDelay Duration `json:"unsubscribe_delay,omitempty"`
+		// KeepaliveInterval keeps each account's shared realtime socket dialed
+		// and periodically pings it so the first turn after idle does not pay a
+		// cold WebSocket dial. 0 disables the keepalive loop.
+		KeepaliveInterval Duration `json:"keepalive_interval,omitempty"`
 	} `json:"realtime"`
 
 	// CacheGeneration is an operator-controlled tag folded into the stable tool
@@ -467,6 +487,7 @@ func Defaults() *Config {
 	c.DeviceTunnel.RandomizeName = true
 	c.DeviceTunnel.WorktreeTTL = Duration(24 * time.Hour)
 	c.DeviceTunnel.WorktreeMaxMB = 1024
+	c.DeviceTunnel.VerboseLogs = false
 	// The archive is off by default: writing on the request path should be a
 	// deliberate choice. Metrics work either way.
 	c.Log.Archive = false
@@ -496,7 +517,10 @@ func Defaults() *Config {
 	c.Upstream.CompactRotateTokens = 0
 	c.Upstream.PrewarmJams = 0
 	c.Upstream.UsageFetchTimeout = Duration(4 * time.Second)
-	c.Upstream.StreamingUsageWait = Duration(0)
+	// A short bounded lookup: when the turn committed (the realtime turn-end
+	// names the assistant event), one ListEvents call already carries usage.
+	c.Upstream.StreamingUsageWait = Duration(1500 * time.Millisecond)
+	c.Upstream.ToolsMode = "envelope"
 	// This gateway exists to expose Capy's free tiers, so the restriction is on
 	// by default.
 	c.Models.AdsOnly = true
@@ -506,8 +530,16 @@ func Defaults() *Config {
 	c.Realtime.URL = "wss://realtime-production.cloud.capy.ai/realtime"
 	persistent := true
 	c.Realtime.Persistent = &persistent
-	c.Realtime.SubscribeWait = 0
+	// Subscribes are issued after the jam exists, so a normal ack lands in a
+	// few hundred milliseconds; waiting briefly for it prevents losing the
+	// first reasoning/content deltas. 0 restores the non-blocking check.
+	c.Realtime.SubscribeWait = Duration(800 * time.Millisecond)
 	c.Realtime.TerminalOnlyModels = []string{"deepseek/"}
+	// Warm sessions are reused across turns within sticky_ttl; keeping their
+	// upstream scope subscribed for minutes avoids a subscribe/ack race and
+	// unsubscribe churn on every turn.
+	c.Realtime.UnsubscribeDelay = Duration(5 * time.Minute)
+	c.Realtime.KeepaliveInterval = Duration(30 * time.Second)
 	return c
 }
 
@@ -705,6 +737,30 @@ func (c *Config) applyEnv() {
 		} else if d, err := time.ParseDuration(v); err == nil && d >= 0 {
 			c.Realtime.SubscribeWait = Duration(d)
 		}
+	}
+	if v := strings.TrimSpace(os.Getenv("CAPY2API_REALTIME_UNSUBSCRIBE_DELAY")); v != "" {
+		if v == "0" || v == "off" {
+			c.Realtime.UnsubscribeDelay = 0
+		} else if d, err := time.ParseDuration(v); err == nil && d >= 0 {
+			c.Realtime.UnsubscribeDelay = Duration(d)
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("CAPY2API_REALTIME_KEEPALIVE_INTERVAL")); v != "" {
+		if v == "0" || v == "off" {
+			c.Realtime.KeepaliveInterval = 0
+		} else if d, err := time.ParseDuration(v); err == nil && d >= 0 {
+			c.Realtime.KeepaliveInterval = Duration(d)
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("CAPY2API_STREAMING_USAGE_WAIT")); v != "" {
+		if v == "0" || v == "off" {
+			c.Upstream.StreamingUsageWait = 0
+		} else if d, err := time.ParseDuration(v); err == nil && d >= 0 {
+			c.Upstream.StreamingUsageWait = Duration(d)
+		}
+	}
+	if v := strings.ToLower(strings.TrimSpace(os.Getenv("CAPY2API_TOOLS_MODE"))); v == "native" || v == "envelope" {
+		c.Upstream.ToolsMode = v
 	}
 	if v, ok := os.LookupEnv("CAPY2API_REALTIME_TERMINAL_ONLY_MODELS"); ok {
 		fields := strings.FieldsFunc(v, func(r rune) bool { return r == ',' || r == ';' || r == '\n' })

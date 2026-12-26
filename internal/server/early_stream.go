@@ -45,10 +45,20 @@ type earlyStream struct {
 	lastContent     time.Time
 	maxContentGap   time.Duration
 	finalReady      chan struct{}
-	rtStop          bool
-	pubStop         bool
-	closed          bool
-	err             error
+	runEndCh        chan struct{}
+	runEndOnce      sync.Once
+	finalMsgSeen    bool
+	terminalEventID string
+	turnOutcome     string
+	// Native tool_use channel: resolved client tool calls captured from
+	// realtime tool-call deltas and polling assistant payloads.
+	nativeResolver *nativeToolResolver
+	nativeSeen     map[string]bool
+	nativeCalls    []openAIToolCall
+	rtStop         bool
+	pubStop        bool
+	closed         bool
+	err            error
 }
 
 // earlyStreamStats is a point-in-time snapshot of what reached the client.
@@ -62,13 +72,124 @@ type earlyStreamStats struct {
 	PubReconnects   int
 	FirstContent    time.Time
 	LastContent     time.Time
+	ContentSpan     time.Duration
 	MaxContentGap   time.Duration
 	OneBlock        bool
+	// Burst marks turns whose visible content arrived as one short burst
+	// (all bytes within burstWindow) even if the transport split it into
+	// several chunks in the same instant.
+	Burst           bool
 	Divergences     int
+	FinalMsgSeen    bool
+	TerminalEventID string
+	RunEnded        bool
 }
 
+// burstWindow is the longest span between the first and last visible content
+// chunk that still counts as one burst (i.e. not an incremental stream).
+const burstWindow = 100 * time.Millisecond
+
+// earlyFinishGrace is how long the public SSE stream is given to deliver its
+// own terminal frames after the realtime run-end and visible content before
+// the gateway ends the turn itself. In practice the public transcript trails
+// run-end by 0.3-0.6s or never arrives before the client's timeout.
+const earlyFinishGrace = 250 * time.Millisecond
+
 func newEarlyStream(emit func(string) error, reasoning func(string) error) *earlyStream {
-	return &earlyStream{emit: emit, reasoning: reasoning, finalReady: make(chan struct{}, 1)}
+	return &earlyStream{emit: emit, reasoning: reasoning, finalReady: make(chan struct{}, 1), runEndCh: make(chan struct{})}
+}
+
+// markRunEnd records that the realtime stream reported the end of the whole
+// run. It is the earliest definitive terminal signal the gateway receives.
+func (e *earlyStream) markRunEnd() {
+	e.runEndOnce.Do(func() { close(e.runEndCh) })
+}
+
+// RunEnded is closed when the realtime stream reported run-end.
+func (e *earlyStream) RunEnded() <-chan struct{} { return e.runEndCh }
+
+// HasContent reports whether any visible content was delivered to the client.
+func (e *earlyStream) HasContent() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.contentBytes > 0
+}
+
+// FinalMsgSeen reports whether a terminal message_user tool call was observed
+// on the realtime stream.
+func (e *earlyStream) FinalMsgSeen() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.finalMsgSeen
+}
+
+// setNativeResolver installs the client tool resolver for the native channel.
+func (e *earlyStream) setNativeResolver(r *nativeToolResolver) {
+	e.mu.Lock()
+	e.nativeResolver = r
+	e.mu.Unlock()
+}
+
+// noteNativeToolCall records a native tool call if it maps onto a declared
+// client tool. Duplicate reports of the same call (realtime delta plus polling
+// payload, or transcript replay) are dropped by event key and argument
+// signature.
+func (e *earlyStream) noteNativeToolCall(eventKey, name string, input json.RawMessage) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.nativeResolver == nil {
+		return false
+	}
+	call, ok := e.nativeResolver.resolve(name, input)
+	if !ok {
+		return false
+	}
+	if e.nativeSeen == nil {
+		e.nativeSeen = map[string]bool{}
+	}
+	sig := "s:" + call.Function.Name + "\x00" + call.Function.Arguments
+	if e.nativeSeen[sig] {
+		return false
+	}
+	if eventKey != "" && e.nativeSeen["k:"+eventKey] {
+		return false
+	}
+	e.nativeSeen[sig] = true
+	if eventKey != "" {
+		e.nativeSeen["k:"+eventKey] = true
+	}
+	e.nativeCalls = append(e.nativeCalls, call)
+	return true
+}
+
+// NativeCalls returns the resolved client tool calls captured this turn.
+func (e *earlyStream) NativeCalls() []openAIToolCall {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if len(e.nativeCalls) == 0 {
+		return nil
+	}
+	return append([]openAIToolCall(nil), e.nativeCalls...)
+}
+
+// deliverEnvelope feeds synthetic envelope text to the underlying sink (the
+// tool gate) without counting it as visible content.
+func (e *earlyStream) deliverEnvelope(text string) error {
+	e.mu.Lock()
+	if e.closed || e.err != nil || e.emit == nil {
+		e.mu.Unlock()
+		return e.err
+	}
+	emit := e.emit
+	e.mu.Unlock()
+	return emit(text)
+}
+
+// TerminalEvent returns the latest turn-end event id and outcome, if any.
+func (e *earlyStream) TerminalEvent() (id, outcome string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.terminalEventID, e.turnOutcome
 }
 
 func (e *earlyStream) writeLocked(text string) {
@@ -209,6 +330,11 @@ func (e *earlyStream) notePublicReconnect() {
 func (e *earlyStream) stats() earlyStreamStats {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	var span time.Duration
+	if e.contentChunks > 1 {
+		span = e.lastContent.Sub(e.firstContent)
+	}
+	burst := e.contentBytes > 0 && (e.contentChunks <= 1 || span <= burstWindow)
 	return earlyStreamStats{
 		ContentChunks:   e.contentChunks,
 		ContentBytes:    e.contentBytes,
@@ -219,9 +345,23 @@ func (e *earlyStream) stats() earlyStreamStats {
 		PubReconnects:   e.pubReconnects,
 		FirstContent:    e.firstContent,
 		LastContent:     e.lastContent,
+		ContentSpan:     span,
 		MaxContentGap:   e.maxContentGap,
 		OneBlock:        e.contentBytes > 0 && e.contentChunks == 1,
+		Burst:           burst,
 		Divergences:     e.divergences,
+		FinalMsgSeen:    e.finalMsgSeen,
+		TerminalEventID: e.terminalEventID,
+		RunEnded:        e.isRunEnded(),
+	}
+}
+
+func (e *earlyStream) isRunEnded() bool {
+	select {
+	case <-e.runEndCh:
+		return true
+	default:
+		return false
 	}
 }
 
@@ -229,10 +369,31 @@ func (e *earlyStream) stats() earlyStreamStats {
 // records first-output timing. Shared by the persistent hub and the legacy
 // per-request socket path.
 func feedRealtimeDelta(ctx context.Context, early *earlyStream, tracker *realtime.FinalTextTracker, d realtime.Delta) error {
+	// Terminal run signals: run-end closes the whole run (after any refused
+	// prose attempt and its delivery retry); turn-end names the committed
+	// assistant event so usage can be fetched by id.
+	switch d.Type {
+	case "run-end":
+		early.markRunEnd()
+	case "turn-end":
+		if d.EventID != "" {
+			early.mu.Lock()
+			early.terminalEventID = d.EventID
+			early.turnOutcome = d.Outcome
+			early.mu.Unlock()
+		}
+	}
 	// DeepSeek's preliminary prose can be unrelated to its message_user
 	// answer. Only stream terminal calls; stored prose remains a fallback.
 	if early.terminalOnly && d.Type == "llm-event" && d.Event.Type == "text-delta" {
 		return nil
+	}
+	if d.Type == "llm-event" && d.Event.Type == "tool-call" && d.Event.Name != "" && d.Event.Name != "message_user" {
+		// Native tool_use bridge: a call naming a declared client tool (or a
+		// common alias with valid required arguments) is captured here and
+		// surfaced as a standard tool_calls after the turn. Capy internals and
+		// unknown names resolve to nothing and stay invisible.
+		early.noteNativeToolCall(d.Event.ID, d.Event.Name, d.Event.Input)
 	}
 	reasoning := d.Type == "llm-event" && d.Event.Type == "reasoning-delta" && d.Event.Text != ""
 	chunk := tracker.Apply(d)
@@ -243,6 +404,9 @@ func feedRealtimeDelta(ctx context.Context, early *earlyStream, tracker *realtim
 			State string `json:"state"`
 		}
 		if json.Unmarshal(d.Event.Input, &v) == nil && (v.State == "final" || v.State == "needs_you") {
+			early.mu.Lock()
+			early.finalMsgSeen = true
+			early.mu.Unlock()
 			select {
 			case early.finalReady <- struct{}{}:
 			default:

@@ -586,6 +586,7 @@ type Pool struct {
 	queueWaitCount atomic.Uint64
 
 	stickyWaitCount     atomic.Uint64
+	stickyWaitInstant   atomic.Uint64
 	stickyWaitTimeouts  atomic.Uint64
 	stickyWaitFallbacks atomic.Uint64
 	stickyWaitNanos     atomic.Int64
@@ -885,6 +886,7 @@ type PoolStats struct {
 	QueueWaitCount uint64  `json:"queue_served"`
 
 	StickyWaitCount     uint64  `json:"sticky_wait_count"`
+	StickyWaitInstant   uint64  `json:"sticky_wait_instant"`
 	StickyWaitTimeouts  uint64  `json:"sticky_wait_timeouts"`
 	StickyWaitFallbacks uint64  `json:"sticky_wait_fallbacks"`
 	StickyWaitAvgMs     float64 `json:"sticky_wait_avg_ms"`
@@ -907,6 +909,7 @@ func (p *Pool) Stats() PoolStats {
 		QueueWakeups:         p.queueWakeups.Load(),
 		QueueWaitCount:       p.queueWaitCount.Load(),
 		StickyWaitCount:      p.stickyWaitCount.Load(),
+		StickyWaitInstant:    p.stickyWaitInstant.Load(),
 		StickyWaitTimeouts:   p.stickyWaitTimeouts.Load(),
 		StickyWaitFallbacks:  p.stickyWaitFallbacks.Load(),
 		CacheAffinityHits:    p.cacheAffinityHits.Load(),
@@ -1339,8 +1342,18 @@ func (p *Pool) AcquireModelPinnedAffinity(ctx context.Context, tried []string, w
 	}
 	start := time.Now()
 	deadline := start.Add(wait)
-	p.stickyWaitCount.Add(1)
 	timedOut := false
+	waited := false
+	// Count a wait only when the bound account is actually at its concurrency
+	// cap. A ready or unavailable account returns without waiting; those were
+	// previously counted as 0ms waits, diluting sticky_wait_avg_ms.
+	noteInstant := func() {
+		if !waited {
+			p.stickyWaitInstant.Add(1)
+		} else {
+			p.stickyWaitNanos.Add(time.Since(start).Nanoseconds())
+		}
+	}
 	for {
 		now := time.Now()
 		p.mu.Lock()
@@ -1348,15 +1361,19 @@ func (p *Pool) AcquireModelPinnedAffinity(ctx context.Context, tried []string, w
 		if st == preferredReady {
 			lease := p.leaseEntryLocked(e, now)
 			p.mu.Unlock()
-			p.stickyWaitNanos.Add(time.Since(start).Nanoseconds())
+			noteInstant()
 			return lease, nil
 		}
 		if st == preferredUnavailable {
 			p.mu.Unlock()
-			p.stickyWaitNanos.Add(time.Since(start).Nanoseconds())
+			noteInstant()
 			return p.acquireModelPreferredCore(ctx, tried, wantOrg, wantModel, preferUID, affinityUID, false)
 		}
 		// preferredFull: wait for a release notification or a short recheck.
+		if !waited {
+			waited = true
+			p.stickyWaitCount.Add(1)
+		}
 		wake := p.wakeCh
 		p.mu.Unlock()
 		remaining := time.Until(deadline)

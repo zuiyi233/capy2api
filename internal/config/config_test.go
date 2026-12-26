@@ -53,8 +53,17 @@ func TestStreamHeartbeatAndReasoningDefaultsAndEnv(t *testing.T) {
 
 func TestRealtimeTerminalOnlyAndSubscribeWaitConfig(t *testing.T) {
 	c := Defaults()
-	if c.Realtime.SubscribeWait.Std() != 0 {
-		t.Fatalf("default subscribe_wait = %s, want 0 (non-blocking)", c.Realtime.SubscribeWait.Std())
+	if c.Realtime.SubscribeWait.Std() != 800*time.Millisecond {
+		t.Fatalf("default subscribe_wait = %s, want 800ms", c.Realtime.SubscribeWait.Std())
+	}
+	if c.Realtime.UnsubscribeDelay.Std() != 5*time.Minute {
+		t.Fatalf("default unsubscribe_delay = %s, want 5m", c.Realtime.UnsubscribeDelay.Std())
+	}
+	if c.Realtime.KeepaliveInterval.Std() != 30*time.Second {
+		t.Fatalf("default keepalive_interval = %s, want 30s", c.Realtime.KeepaliveInterval.Std())
+	}
+	if c.DeviceTunnel.VerboseLogs || c.Upstream.ToolsMode != "envelope" {
+		t.Fatalf("default verbose_logs=%v tools_mode=%q", c.DeviceTunnel.VerboseLogs, c.Upstream.ToolsMode)
 	}
 	if len(c.Realtime.TerminalOnlyModels) != 1 || c.Realtime.TerminalOnlyModels[0] != "deepseek/" {
 		t.Fatalf("default terminal_only_models = %#v", c.Realtime.TerminalOnlyModels)

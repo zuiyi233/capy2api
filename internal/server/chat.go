@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"capy2api/internal/config"
 	"capy2api/internal/pool"
 	"capy2api/internal/publicapi"
 	"capy2api/internal/store"
@@ -38,6 +39,12 @@ type chatRequest struct {
 	ToolChoice json.RawMessage `json:"tool_choice,omitempty"`
 	// ParallelToolCalls defaults to true; false asks for at most one call.
 	ParallelToolCalls *bool `json:"parallel_tool_calls,omitempty"`
+	// ToolsMode optionally overrides upstream.tools_mode for this request:
+	// "envelope" (JSON envelope prompt) or "native" (native tool-calling prompt).
+	ToolsMode string `json:"tools_mode,omitempty"`
+	// ClientTools is an accepted alias for ToolsMode so agent clients can opt
+	// into the native channel without a separate config change.
+	ClientTools string `json:"client_tools,omitempty"`
 	// StreamOptions is accepted for OpenAI streaming compatibility. When the
 	// caller asks for include_usage we emit the trailing usage chunk before [DONE].
 	StreamOptions *streamOptions `json:"stream_options,omitempty"`
@@ -170,14 +177,16 @@ const maxPromptChars = 120000
 
 // plainTextInstruction is prepended when Upstream.PlainTextDirective is on.
 //
-// Capy's models run as agents on the device. This gateway forwards text only,
-// so anything the agent does with its tools is invisible to the caller: the
-// turn just takes longer and sometimes ends with no text at all. Telling the
-// model to answer directly turns a 68-second tool loop into a 14-second answer
-// for the same prompt.
-const plainTextInstruction = "Answer in text only. Do not call tools, run commands, " +
-	"or read or write files. If you need more information to answer, say what you need " +
-	"instead of trying to fetch it."
+// Capy's models act as agents on the device. The delivery path is the
+// message_user tool: plain assistant prose is rejected by Capy's
+// delivery_reminder and retried in a second model turn, which measured 9-10s
+// of extra latency and a second "final reply not delivered" round. Asking for
+// the answer through message_user directly produces a single turn: measured on
+// 162, particle 14.4s -> 4.9s and deepseek/glm 5-8s end to end.
+const plainTextInstruction = "Deliver your final answer by calling the message_user tool with state \"final\" " +
+	"and the full answer in its text field. The user only sees message_user calls; ordinary text is not " +
+	"delivered to the user. Do not call any other tools, run commands, or read or write files. " +
+	"If you need more information, ask for it in message_user instead of fetching it."
 
 // directiveFor returns the instruction to prepend for this request. Requests
 // carrying client tools get the tool-bridge directive instead of the plain
@@ -203,9 +212,29 @@ func (s *Server) directiveFor(req *chatRequest) string {
 		specs = req.toolSpecs
 	}
 	if len(specs) > 0 {
+		if req.nativeToolsMode(s.cfg) {
+			return nativeToolCatalogDirective(specs, s.promptGeneration())
+		}
 		return toolCatalogDirective(specs, s.promptGeneration())
 	}
 	return s.directive()
+}
+
+// nativeToolsMode reports whether this request should ask the model to call
+// client tools natively instead of writing the JSON envelope. Request fields
+// override the server-level upstream.tools_mode setting.
+func (req *chatRequest) nativeToolsMode(cfg *config.Config) bool {
+	if req == nil {
+		return false
+	}
+	mode := strings.ToLower(strings.TrimSpace(req.ToolsMode))
+	if mode == "" {
+		mode = strings.ToLower(strings.TrimSpace(req.ClientTools))
+	}
+	if mode == "" && cfg != nil {
+		mode = strings.ToLower(strings.TrimSpace(cfg.Upstream.ToolsMode))
+	}
+	return mode == "native"
 }
 
 // turnConstraint returns the per-turn tool_choice/parallel constraint that is
@@ -1132,6 +1161,13 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 		early.reqID = tr.getRequestID()
 	}
 	early.onDivergence = func(string) { s.streamDivergences.Add(1) }
+	if req != nil {
+		specs := req.toolSpecs
+		if len(specs) == 0 {
+			specs = req.allTools()
+		}
+		early.setNativeResolver(newNativeToolResolver(specs))
+	}
 	emit = early.emitAuthoritative
 	res := sessionFrom(ctx)
 	affinityKey := ""
@@ -1155,6 +1191,18 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 	defer func() {
 		if rtCancel != nil {
 			rtCancel()
+		}
+		// Surface native client tool calls through the same tool gate the JSON
+		// envelope uses, so every protocol emits standard tool_calls. This runs
+		// before finish() (which closes the sink) and before gate.Finish().
+		if retErr == nil {
+			if calls := early.NativeCalls(); len(calls) > 0 {
+				if env := nativeCallsEnvelope(calls); env != "" {
+					if err := early.deliverEnvelope(env); err != nil {
+						retErr = err
+					}
+				}
+			}
 		}
 		early.finish()
 		if retErr == nil {
@@ -1212,11 +1260,19 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 	collectGapMs := int64(0)
 	defer func() {
 		st := early.stats()
+		// Burst is a streaming-delivery diagnostic: a non-streaming response is
+		// delivered as one block by definition and must not inflate it.
+		if req == nil || !req.streamingResponse {
+			st.Burst = false
+		}
 		if tr := traceFrom(ctx); tr != nil {
 			tr.setStreamStats(st)
 		}
 		if st.OneBlock {
 			s.streamSingleBlocks.Add(1)
+		}
+		if st.Burst {
+			s.streamBurstTurns.Add(1)
 		}
 		if st.ContentBytes > 0 || st.ReasoningBytes > 0 {
 			firstStr, lastStr := "0s", "0s"
@@ -1224,10 +1280,10 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 				firstStr = st.FirstContent.Sub(start).Round(time.Millisecond).String()
 				lastStr = st.LastContent.Sub(start).Round(time.Millisecond).String()
 			}
-			log.Printf("chat: jam=%s req=%s stream stats (content_chunks=%d content_bytes=%d reasoning_chunks=%d reasoning_bytes=%d pub_bytes=%d rt_bytes=%d first_content=%s last_content=%s max_gap=%s reconnects=%d divergences=%d one_block=%v terminal_only=%v)",
+			log.Printf("chat: jam=%s req=%s stream stats (content_chunks=%d content_bytes=%d reasoning_chunks=%d reasoning_bytes=%d pub_bytes=%d rt_bytes=%d first_content=%s last_content=%s span=%s max_gap=%s reconnects=%d divergences=%d one_block=%v burst=%v terminal_only=%v run_end=%v final_msg=%v)",
 				jamID, reqIDFromCtx(ctx), st.ContentChunks, st.ContentBytes, st.ReasoningChunks, st.ReasoningBytes,
-				st.PubBytes, st.RtBytes, firstStr, lastStr, st.MaxContentGap.Round(time.Millisecond),
-				st.PubReconnects, st.Divergences, st.OneBlock, early.terminalOnly)
+				st.PubBytes, st.RtBytes, firstStr, lastStr, st.ContentSpan.Round(time.Millisecond), st.MaxContentGap.Round(time.Millisecond),
+				st.PubReconnects, st.Divergences, st.OneBlock, st.Burst, early.terminalOnly, st.RunEnded, st.FinalMsgSeen)
 		}
 	}()
 	defer func() {
@@ -1392,6 +1448,12 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 			return err
 		}
 		if pre := s.takePrewarm(acc, org, model); pre != nil {
+			// Release the placeholder local subscription right before the turn's
+			// own listener attaches; the upstream scope stays subscribed for
+			// realtime.unsubscribe_delay so the new Subscribe returns at once.
+			if pre.unsub != nil {
+				pre.unsub()
+			}
 			// A prewarmed blank jam has one automatic assistant turn already
 			// finished. Seed the cursor after it so only this turn's output is
 			// streamed and metered.
@@ -1409,11 +1471,12 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 			setupDur = time.Since(start)
 			log.Printf("chat: jam=%s fresh via prewarmed jam (setup=%s)", jamID, setupDur.Round(time.Millisecond))
 		} else {
-			// Capy accepts a client-generated jam id, so pre-announce it to the
-			// realtime listener before CreateJam; the subscribe completes while the
-			// create request is still in flight instead of after the first delta.
+			// Announce the jam to the realtime listener only after CreateJam
+			// returns. Subscribing to an id that does not exist yet gets no ack
+			// from the realtime gateway, which forced the old pre-announce path
+			// into a 1.3s subscribe retry raced against turn-start. A fresh jam
+			// exists now, so the subscribe ack lands well before the first delta.
 			preJamID := upstream.NewJamID()
-			announceJam(preJamID)
 			jam, err := s.client.CreateJamWithID(ctx, jwt, org, acc.DeviceID, fullPrompt, model, threadTitle(req.Messages), preJamID, upstreamFiles(files)...)
 			if err != nil {
 				return err
@@ -1421,9 +1484,8 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 			jamID = jam.ID
 			if jamID == "" {
 				jamID = preJamID
-			} else if jamID != preJamID {
-				announceJam(jamID)
 			}
+			announceJam(jamID)
 			setupDur = time.Since(start)
 		}
 		baseKey := ""
@@ -1475,13 +1537,14 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 				s.sess.markCursorResync(key)
 			}
 			if req != nil && req.usage.empty() {
+				terminalEventID, _ := early.TerminalEvent()
 				if !req.streamingResponse {
 					if u := s.fetchTurnUsage(ctx, jwt, org, jamID, collectBefore, start); u != nil {
 						req.usage.add(u)
 					}
 				} else if req.wantStreamUsage {
 					if wait := s.streamingUsageWaitFor(model); wait > 0 {
-						if u := s.fetchTurnUsageBounded(ctx, wait, jwt, org, jamID, collectBefore, start); u != nil {
+						if u := s.fetchTurnUsageBoundedForEvent(ctx, wait, jwt, org, jamID, collectBefore, terminalEventID, start); u != nil {
 							req.usage.add(u)
 						}
 					}
@@ -1601,6 +1664,15 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 				lastAssistant = ev.Payload
 				sawAssistant = true
 				req.usage.add(p.Usage)
+				// Native tool_use blocks naming declared client tools are
+				// captured as standard tool calls (additive to the envelope).
+				for _, b := range p.Blocks {
+					if b.Type != "tool_use" || b.ToolName == "" || b.ToolName == "message_user" {
+						continue
+					}
+					key := ev.ID + "|" + b.ToolCallID + "|" + b.ID
+					early.noteNativeToolCall(key, b.ToolName, b.Args)
+				}
 
 				if txt, ok := upstream.ExtractMessageUserText(ev.Payload); ok && txt != "" {
 					// Authoritative channel: drop any buffered prose copy.
@@ -1851,29 +1923,62 @@ func (s *Server) EvictPublicClient(apiKey string) {
 // emitting text as it arrives. cursor is the last event ID already consumed
 // for this thread; only events after it are considered. It returns the latest
 // event ID seen so the session can resume without replaying old transcripts.
+//
+// When the parallel realtime listener has already reported run-end and visible
+// content was delivered, the public stream is cut short after a short grace so
+// the turn does not hang on a transcript/end frame Capy sometimes never sends.
+// The caller then marks the cursor for resync on the next warm turn.
 func (s *Server) streamViaPublic(ctx context.Context, apiKey, jamID, cursor string, stallTimeout time.Duration, emit func(string) error, live ...*earlyStream) (lastID string, stoppedAtTranscript bool, retErr error) {
 	pub := s.publicClient(apiKey)
 	acc := publicapi.NewAccumulator()
 	lastID = cursor
+	var es *earlyStream
+	if len(live) > 0 {
+		es = live[0]
+	}
 
 	turn := s.cfg.Upstream.TurnTimeout.Std()
 	if turn <= 0 {
 		turn = 10 * time.Minute
 	}
 	streamCtx, guard := withStall(ctx, stallTimeout)
-	if len(live) > 0 {
-		live[0].watch.Store(guard)
+	if es != nil {
+		es.watch.Store(guard)
 	}
 	defer guard.Close()
 	turnCtx, cancel := context.WithTimeout(streamCtx, turn)
 	defer cancel()
+	earlyCtx, earlyCancel := context.WithCancel(turnCtx)
+	defer earlyCancel()
+	var earlyStopped atomic.Bool
+	if es != nil {
+		go func() {
+			select {
+			case <-es.RunEnded():
+			case <-earlyCtx.Done():
+				return
+			}
+			timer := time.NewTimer(earlyFinishGrace)
+			defer timer.Stop()
+			select {
+			case <-timer.C:
+			case <-earlyCtx.Done():
+				return
+			}
+			if earlyCtx.Err() != nil || !es.HasContent() {
+				return
+			}
+			earlyStopped.Store(true)
+			earlyCancel()
+		}()
+	}
 
 	emitted := 0
 	sawWorking := false
 	for attempt := 1; attempt <= publicSSEMaxAttempts; attempt++ {
 		attemptStoppedAtTranscript := false
 		var emitErr error
-		err := pub.StreamThreadWithOptions(turnCtx, jamID, publicapi.StreamOptions{After: lastID}, func(f publicapi.Frame) error {
+		err := pub.StreamThreadWithOptions(earlyCtx, jamID, publicapi.StreamOptions{After: lastID}, func(f publicapi.Frame) error {
 			// Pure keepalive frames prove the socket is alive but not that the model
 			// is making progress; they must not defeat the stall watchdog.
 			if f.ID != "" {
@@ -1934,6 +2039,13 @@ func (s *Server) streamViaPublic(ctx context.Context, apiKey, jamID, cursor stri
 		if emitErr != nil {
 			return lastID, false, emitErr
 		}
+		if earlyStopped.Load() {
+			// Realtime run-end plus delivered content already settled this turn;
+			// ending here avoids waiting on a late/missing public transcript.
+			if emitted > 0 || acc.Text() != "" || (es != nil && es.HasContent()) {
+				return lastID, true, nil
+			}
+		}
 		if errors.Is(err, errStopStream) {
 			if attemptStoppedAtTranscript || acc.Done() {
 				return lastID, attemptStoppedAtTranscript && !acc.Done(), nil
@@ -1971,8 +2083,22 @@ func (s *Server) streamViaPublic(ctx context.Context, apiKey, jamID, cursor stri
 				case <-ctx.Done():
 					timer.Stop()
 					return lastID, false, ctx.Err()
+				case <-earlyCtx.Done():
+					timer.Stop()
+					if earlyStopped.Load() && (emitted > 0 || acc.Text() != "" || (es != nil && es.HasContent())) {
+						return lastID, true, nil
+					}
+					if turnCtx.Err() != nil {
+						if stallTimeout > 0 && guard.Fired() && ctx.Err() == nil {
+							return lastID, false, fmt.Errorf("no progress for %s: %w", stallTimeout, errNoProgress)
+						}
+						return lastID, false, turnCtx.Err()
+					}
 				case <-turnCtx.Done():
 					timer.Stop()
+					if earlyStopped.Load() && (emitted > 0 || acc.Text() != "" || (es != nil && es.HasContent())) {
+						return lastID, true, nil
+					}
 					if stallTimeout > 0 && guard.Fired() && ctx.Err() == nil {
 						return lastID, false, fmt.Errorf("no progress for %s: %w", stallTimeout, errNoProgress)
 					}
@@ -2089,9 +2215,9 @@ var errEmptyTurn = errors.New("the model completed the turn without producing te
 // more, with the failure named, usually produces the text: measured against an
 // agent-style system prompt, the recovery turn answered where the first did
 // not.
-const emptyTurnRecovery = "Your previous turn produced no text at all. " +
-	"Reply now with a plain-text answer to the last question. " +
-	"Do not use any tools, do not run commands, do not read or write files."
+const emptyTurnRecovery = "Your previous turn produced no visible text at all. " +
+	"Deliver the answer now by calling the message_user tool with state \"final\" and the full answer in its text field. " +
+	"Do not use any other tools, do not run commands, do not read or write files."
 
 // turnHandlers are the client-facing sinks for one chat request.
 type turnHandlers struct {
@@ -2282,7 +2408,10 @@ func (s *Server) runWithRotation(ctx context.Context, key string, req *chatReque
 		histSig := nextHistorySig(req.Messages, replyText.String(), replyCalls)
 		replyMu.Unlock()
 		out := turnOutcome{TextChunks: textChunks, ToolCalls: toolCalls, ReplySig: replySig}
-		if err == nil {
+		// TTFT is a streaming metric: time to the first token the caller sees.
+		// A non-streaming turn only produces a whole body, so its first-token
+		// time would just duplicate TTFB and skew the account selector.
+		if err == nil && req != nil && req.streamingResponse {
 			if v := attemptTTFT.Load(); v > 0 {
 				l.NoteFirstToken(time.Duration(v))
 			}

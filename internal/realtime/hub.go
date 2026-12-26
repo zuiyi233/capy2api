@@ -19,11 +19,13 @@ var ErrHubClosed = errors.New("realtime: hub closed")
 var ErrHubSubscriptionLimit = errors.New("realtime: subscription limit reached")
 
 const (
-	defaultHubUnsubscribeDelay = 1500 * time.Millisecond
+	defaultHubUnsubscribeDelay = 5 * time.Minute
 	maxHubSubsPerJam           = 32
 	maxHubSubsTotal            = 1024
 	hubWriteTimeout            = 5 * time.Second
 	subscribeRetryDelay        = 1300 * time.Millisecond
+	keepaliveDialTimeout       = 10 * time.Second
+	keepalivePingTimeout       = 5 * time.Second
 )
 
 type hubTimer struct {
@@ -103,8 +105,9 @@ type Hub struct {
 	onUnsubscribe    func(error)
 	onLimitReject    func()
 
-	closed   bool
-	closedCh chan struct{}
+	closed           bool
+	closedCh         chan struct{}
+	keepaliveStarted bool
 }
 
 // SetOnSlowDrop installs a callback invoked whenever a slow subscriber is
@@ -135,6 +138,66 @@ func (h *Hub) SetUnsubscribeDelay(d time.Duration) {
 	h.mu.Lock()
 	h.unsubscribeDelay = d
 	h.mu.Unlock()
+}
+
+// StartKeepalive keeps the account's shared socket warm: when no socket is
+// open it dials one in the background, and when one is open it pings it so a
+// half-open connection is detected before a turn relies on it. A zero or
+// negative interval disables keepalive.
+func (h *Hub) StartKeepalive(interval time.Duration) {
+	if interval <= 0 {
+		return
+	}
+	h.mu.Lock()
+	if h.closed || h.keepaliveStarted {
+		h.mu.Unlock()
+		return
+	}
+	h.keepaliveStarted = true
+	h.mu.Unlock()
+	go h.keepaliveLoop(interval)
+}
+
+func (h *Hub) keepaliveLoop(interval time.Duration) {
+	// Dial or verify right away so a hub created at startup is warm before its
+	// first turn rather than waiting one full interval.
+	h.keepaliveOnce()
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-h.closedCh:
+			return
+		case <-t.C:
+			h.keepaliveOnce()
+		}
+	}
+}
+
+func (h *Hub) keepaliveOnce() {
+	h.mu.Lock()
+	c := h.conn
+	closed := h.closed
+	h.mu.Unlock()
+	if closed {
+		return
+	}
+	if c == nil {
+		ctx, cancel := context.WithTimeout(context.Background(), keepaliveDialTimeout)
+		defer cancel()
+		if _, err := h.ensureConn(ctx); err != nil {
+			if !errors.Is(err, ErrHubClosed) {
+				log.Printf("realtime: keepalive dial failed: %v", err)
+			}
+		}
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), keepalivePingTimeout)
+	defer cancel()
+	if err := c.conn.Ping(ctx); err != nil {
+		log.Printf("realtime: keepalive ping failed, dropping socket: %v", err)
+		h.connLost(c)
+	}
 }
 
 func (h *Hub) noteSubscribeRetry(jamID, reason string) {

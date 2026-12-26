@@ -70,6 +70,9 @@ type Options struct {
 	AllowBash bool
 	// ClientVersion is advertised in the hello frame.
 	ClientVersion string
+	// VerboseLogs logs every inbound control frame (ping, credit, ...).
+	// Off by default: those frames arrive every few seconds.
+	VerboseLogs bool
 	// Logger receives connection lifecycle events. Optional.
 	Logger *log.Logger
 }
@@ -322,7 +325,7 @@ func (r *Runtime) onControl(ctx context.Context, data []byte) error {
 		r.opts.Logger.Printf("device tunnel: unparseable frame: %.200s", string(data))
 		return nil // ignore unparseable noise rather than dropping the tunnel
 	}
-	if r.opts.Logger != nil && f.Type != "open" && f.Type != "close" {
+	if r.opts.VerboseLogs && r.opts.Logger != nil && f.Type != "open" && f.Type != "close" {
 		// session-config carries a bearer and a transfer secret; never echo a
 		// frame body that might hold a credential.
 		if f.Type == "session-config" {
@@ -330,6 +333,9 @@ func (r *Runtime) onControl(ctx context.Context, data []byte) error {
 		} else {
 			r.opts.Logger.Printf("device tunnel: <- %s %.120s", f.Type, string(data))
 		}
+	} else if !r.opts.VerboseLogs && r.opts.Logger != nil && f.Type == "session-config" {
+		// Logged once per connection and safe: useful to see handshakes.
+		r.opts.Logger.Printf("device tunnel: <- session-config")
 	}
 	switch f.Type {
 	case "ping":

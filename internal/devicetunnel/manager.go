@@ -200,6 +200,7 @@ func (m *Manager) startOne(parent context.Context, a *store.Account) {
 		WorktreeQuotaBase: m.worktreeBase(),
 		WorktreeMaxBytes:  m.worktreeMaxBytes(),
 		AllowBash:         m.cfg.DeviceTunnel.AllowBash,
+		VerboseLogs:       m.cfg.DeviceTunnel.VerboseLogs,
 		Logger:            log.Default(),
 	})
 

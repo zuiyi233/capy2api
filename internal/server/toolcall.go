@@ -207,11 +207,13 @@ func toolBridgeDirective(specs []toolSpec) string {
 
 func toolBridgeDirectivePolicy(specs []toolSpec, p toolPolicy) string {
 	var b strings.Builder
-	b.WriteString("Answer in text only. Do not call any built-in device tools, run commands, or read or write files.\n")
-	b.WriteString("To call a client tool, reply with ONLY a single JSON object in this exact shape, with no markdown fence and no prose around it:\n")
+	b.WriteString("Deliver your reply by calling the message_user tool with state \"final\" and the full reply in its text field. " +
+		"The user only sees message_user calls; ordinary text is not delivered to the user. " +
+		"Do not call any other built-in device tools, run commands, or read or write files.\n")
+	b.WriteString("To call a client tool, put ONLY a single JSON object in the message_user text field, in this exact shape, with no markdown fence and no prose around it:\n")
 	b.WriteString(`{"capy_tool_call":{"name":"<tool_name>","arguments":{...}}}` + "\n")
 	if p.Parallel {
-		b.WriteString("If more than one tool call is needed, use " + `{"capy_tool_calls":[{"name":"...","arguments":{...}}]}` + ".\n")
+		b.WriteString("If more than one tool call is needed, put " + `{"capy_tool_calls":[{"name":"...","arguments":{...}}]}` + " in the message_user text field.\n")
 	}
 	b.WriteString("Rules:\n")
 	b.WriteString("- name must be exactly one of the listed tools\n")
@@ -250,11 +252,13 @@ func toolCatalogDirective(specs []toolSpec, generation string) string {
 	}
 	var b strings.Builder
 	b.WriteString("Prompt cache generation: " + generation + ".\n")
-	b.WriteString("Answer in text only. Do not call any built-in device tools, run commands, or read or write files.\n")
-	b.WriteString("To call a client tool, reply with ONLY a single JSON object in this exact shape, with no markdown fence and no prose around it:\n")
+	b.WriteString("Deliver your reply by calling the message_user tool with state \"final\" and the full reply in its text field. " +
+		"The user only sees message_user calls; ordinary text is not delivered to the user. " +
+		"Do not call any other built-in device tools, run commands, or read or write files.\n")
+	b.WriteString("To call a client tool, put ONLY a single JSON object in the message_user text field, in this exact shape, with no markdown fence and no prose around it:\n")
 	b.WriteString(`{"capy_tool_call":{"name":"<tool_name>","arguments":{...}}}` + "\n")
-	b.WriteString("When more than one tool call is permitted for the turn, you may instead reply with " +
-		`{"capy_tool_calls":[{"name":"...","arguments":{...}}]}` + ".\n")
+	b.WriteString("When more than one tool call is permitted for the turn, you may instead put " +
+		`{"capy_tool_calls":[{"name":"...","arguments":{...}}]}` + " in the message_user text field.\n")
 	b.WriteString("Rules:\n")
 	b.WriteString("- name must be exactly one of the listed tools\n")
 	b.WriteString("- arguments must be a JSON object matching that tool's parameter schema\n")
@@ -305,7 +309,7 @@ func toolTurnPolicyConstraint(p toolPolicy) string {
 // promptTemplateVersion whenever a prompt template change should invalidate
 // warm jams; operators can add a config tag on top.
 const (
-	promptTemplateVersion   = "tools-stable-v2"
+	promptTemplateVersion   = "tools-stable-v3"
 	defaultPromptGeneration = promptTemplateVersion
 )
 

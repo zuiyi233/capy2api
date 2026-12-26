@@ -78,6 +78,7 @@ func (s *Server) baseStatusSnapshot(healthy, online, known int, accounts any, ke
 		"stream_diagnostics": map[string]any{
 			"divergences_total":                 s.streamDivergences.Load(),
 			"single_block_turns":                s.streamSingleBlocks.Load(),
+			"burst_turns":                       s.streamBurstTurns.Load(),
 			"realtime_slow_drops_total":         s.realtimeSlowDrops.Load(),
 			"realtime_resubscribes":             s.realtimeResubscribes.Load(),
 			"realtime_subscribe_retries_total":  s.realtimeSubscribeRetries.Load(),
@@ -139,6 +140,8 @@ func (s *Server) baseStatusSnapshot(healthy, online, known int, accounts any, ke
 			"first_content_p50_ms":  snap.FirstContentP50,
 			"first_content_p95_ms":  snap.FirstContentP95,
 			"first_content_samples": snap.FirstContentSamples,
+			"stream_turns":          snap.StreamTurns,
+			"stream_burst_turns":    snap.StreamBurstTurns,
 			"by_key":                snap.ByKey,
 			"by_model":              snap.ByModel,
 		}
@@ -292,6 +295,7 @@ func (s *Server) renderMetrics() string {
 	counter("capy2api_realtime_subscription_limit_rejects_total", "Realtime subscribe requests rejected by the local subscription table limit.", s.realtimeLimitRejects.Load())
 	counter("capy2api_stream_divergences_total", "Stream prefix divergences between realtime and public SSE.", s.streamDivergences.Load())
 	counter("capy2api_stream_single_block_turns_total", "Streaming turns whose visible content arrived as one block.", s.streamSingleBlocks.Load())
+	counter("capy2api_stream_burst_turns_total", "Streaming turns whose visible content arrived as one short burst.", s.streamBurstTurns.Load())
 	counter("capy2api_invalid_tool_calls_total", "Tool calls rejected as malformed upstream envelopes.", s.invalidToolCalls.Load())
 	gauge("capy2api_prewarm_jams_ready", "Prewarmed blank jams ready to consume.", float64(s.prewarmReadyCount()))
 
@@ -456,6 +460,10 @@ func (s *Server) renderMetrics() string {
 			familyCounter("capy2api_model_stream_one_block_turns_total", "Streaming turns whose content arrived as one block, by model (process lifetime).")
 			for _, model := range models {
 				fmt.Fprintf(&b, "capy2api_model_stream_one_block_turns_total{model=\"%s\"} %d\n", promEscapeLabel(model), lt.ByModel[model].OneBlockTurns)
+			}
+			familyCounter("capy2api_model_stream_burst_turns_total", "Streaming turns whose content arrived as one short burst, by model (process lifetime).")
+			for _, model := range models {
+				fmt.Fprintf(&b, "capy2api_model_stream_burst_turns_total{model=\"%s\"} %d\n", promEscapeLabel(model), lt.ByModel[model].BurstTurns)
 			}
 			familyCounter("capy2api_model_stream_reconnects_total", "Public SSE reconnects by model (process lifetime).")
 			for _, model := range models {

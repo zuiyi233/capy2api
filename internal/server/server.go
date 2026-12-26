@@ -43,6 +43,7 @@ type Server struct {
 	// whose visible content arrived as a single block.
 	streamDivergences  atomic.Uint64
 	streamSingleBlocks atomic.Uint64
+	streamBurstTurns   atomic.Uint64
 
 	// Realtime diagnostics. Slow drops are counted process-wide via a hub
 	// callback so the counter never decreases when a hub is recreated.
@@ -132,6 +133,7 @@ func (s *Server) Start(ctx context.Context) {
 	go s.responses.RunPersister(ctx)
 	go s.runModelRefresher(ctx)
 	go s.runTokenWarmer(ctx)
+	go s.StartRealtimeKeepalive(ctx)
 	go func() {
 		<-ctx.Done()
 		s.rtMu.Lock()

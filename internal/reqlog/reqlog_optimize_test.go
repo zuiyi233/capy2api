@@ -29,7 +29,7 @@ func TestSnapshotTTFTSeparateFromTTFB(t *testing.T) {
 	r := New(Config{})
 	for _, tc := range []struct{ ttfb, ttft int64 }{{2, 100}, {4, 300}, {6, 500}} {
 		r.Begin()
-		r.Record(Event{Time: time.Now(), OK: true, Status: 200, TTFBMs: tc.ttfb, TTFTMs: tc.ttft})
+		r.Record(Event{Time: time.Now(), Stream: true, OK: true, Status: 200, TTFBMs: tc.ttfb, TTFTMs: tc.ttft})
 	}
 	snap := r.Snapshot()
 	if snap.TTFTP50Ms != 300 || snap.TTFTP95Ms != 500 || snap.TTFTSamples != 3 {
@@ -48,6 +48,7 @@ func TestSnapshotFirstFrameAndFirstContent(t *testing.T) {
 		{FirstFrameMs: 0, FirstReasoningMs: 0, FirstContentMs: 0, TTFTMs: 0},
 	}
 	for _, e := range events {
+		e.Stream = true
 		e.Time = time.Now()
 		e.OK = true
 		e.Status = 200
